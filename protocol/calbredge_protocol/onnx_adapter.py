@@ -163,7 +163,7 @@ class ONNXRuntimeAdapter(RuntimeAdapter):
             if self._has_nvidia_gpu():
                 if self._is_jetson():
                     print(
-                        "Jetson detected — standard onnxruntime does not include "
+                        "Jetson detected: standard onnxruntime does not include "
                         "CUDA support. Install NVIDIA's Jetson build:\n"
                         "pip install https://pypi.jetson-ai-lab.io/jp6/cu126/+f/4eb/"
                         "e6a8902dc7708/onnxruntime_gpu-1.23.0-cp310-cp310-linux_aarch64.whl\n"
@@ -176,7 +176,7 @@ class ONNXRuntimeAdapter(RuntimeAdapter):
                         "installation. See: https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html"
                     )
             else:
-                print("ℹ No GPU detected — running on CPUExecutionProvider")
+                print("ℹ No GPU detected: running on CPUExecutionProvider")
 
         self.is_loaded = True
 
@@ -351,7 +351,7 @@ class ONNXRuntimeAdapter(RuntimeAdapter):
         self._last_run_status, self._last_run_status_reason = classify_run(
             stats.p50_ms, stats.p99_ms
         )
-        print(f"✓ Benchmark complete — provider: {self._active_provider}")
+        print(f"✓ Benchmark complete (provider {self._active_provider})")
         return stats
 
     def unload(self) -> None:

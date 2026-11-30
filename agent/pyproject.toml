@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "calbredge"
-version = "0.3.0"
+version = "0.3.1"
 description = "Edge AI inference benchmarking agent"
 requires-python = ">=3.10"
 # LICENSE is the Apache License 2.0 text, unmodified; NOTICE is the attribution
@@ -23,7 +23,7 @@ dependencies = [
     # Exact: agent and protocol are released together and their internal API
     # is not stable across versions. tests/open/test_packaging.py keeps this equal
     # to protocol's own version.
-    "calbredge-protocol==0.3.0",
+    "calbredge-protocol==0.3.1",
     # v2 result fields are derived from the source .onnx graph
     # (calbredge/onnx_contract.py). Needs no numpy 2 (Jetson: numpy<2).
     "onnx>=1.16",

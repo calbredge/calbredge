@@ -157,8 +157,9 @@ def _split(args: list[str]) -> tuple[list[str], list[str]]:
 def test_quickstart_covers_the_whole_path():
     """One walkthrough per target, each from setup to its first run. A Jetson and an RK3588:
     install from a clone with the constraints file, set up the clock unit, check the target,
-    init, then run, the RK3588 after converting on an x86 host. On x86, where init can't run,
-    check the host and run with a bundled protocol."""
+    init, then run, the RK3588 after converting on an x86 host; the Jetson then runs INT8 on
+    the user's images and measures its fidelity. On x86, where init can't run, check the host
+    and run with a bundled protocol."""
     text = DOCS[0].read_text()
     assert 'pip install -c constraints/jetson-jp6.2-py310.txt ./protocol "./agent[jetson]"' in text
     assert 'pip install -c constraints/rk3588-jammy-py310.txt ./protocol "./agent[rk3588]"' in text
@@ -169,6 +170,7 @@ def test_quickstart_covers_the_whole_path():
     assert 'pip install ./protocol "./agent[onnxruntime]"' in text
     assert subcommands == [
         *["doctor", "init", "init", "run"],  # NVIDIA Jetson
+        *["run", "fidelity"],  # NVIDIA Jetson, INT8 on your own images
         *["convert", "doctor", "init", "run"],  # Rockchip RK3588, RKNN
         *["doctor", "run"],  # x86_64 Linux, ONNX Runtime
     ]

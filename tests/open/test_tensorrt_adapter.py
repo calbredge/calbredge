@@ -17,9 +17,10 @@ from calbredge_protocol.adapters import _get_nvpmodel_mode
 from calbredge_protocol.autodetect import get_adapter
 from calbredge_protocol.tensorrt_adapter import (
     TensorRTAdapter,
-    _make_calibrator,
     _trt_dtype_to_numpy,
 )
+
+from tests.open.calibration_images import calibration_kwargs, drain_calibrator
 
 # ---------------------------------------------------------------------------
 # Shared mock-module builders
@@ -58,7 +59,7 @@ def _make_trt_mock():
     class _NetworkDefinitionCreationFlag:
         EXPLICIT_BATCH = 0
 
-    class _IInt8EntropyCalibrator2:
+    class _IInt8MinMaxCalibrator:
         def __init__(self):
             pass
 
@@ -68,7 +69,7 @@ def _make_trt_mock():
     trt.BuilderFlag = _BuilderFlag
     trt.MemoryPoolType = _MemoryPoolType
     trt.NetworkDefinitionCreationFlag = _NetworkDefinitionCreationFlag
-    trt.IInt8EntropyCalibrator2 = _IInt8EntropyCalibrator2
+    trt.IInt8MinMaxCalibrator = _IInt8MinMaxCalibrator
     return trt
 
 
@@ -428,17 +429,16 @@ class TestPrecisionFlags:
         config = builder.create_builder_config.return_value
         config.set_flag.assert_called_with(trt.BuilderFlag.FP16)
 
-    @patch("calbredge_protocol.tensorrt_adapter._make_calibrator")
-    def test_int8_flag_and_calibrator_set(self, mock_calib, onnx_file, trt_mocks):
+    def test_int8_flag_and_calibrator_set(self, onnx_file, trt_mocks, tmp_path):
         trt, _cuda, engine, _context = trt_mocks
-        builder, *_ = _make_builder_mock(trt, engine)
+        builder, _, config, _, _ = _make_builder_mock(trt, engine)
+        drain_calibrator(builder, config)
 
-        adapter = TensorRTAdapter(precision="int8")
+        adapter = TensorRTAdapter(precision="int8", **calibration_kwargs(tmp_path))
         adapter.load_model(onnx_file)
 
-        config = builder.create_builder_config.return_value
         config.set_flag.assert_called_with(trt.BuilderFlag.INT8)
-        assert config.int8_calibrator is not None
+        assert config.int8_calibrator.fed == 50
 
     def test_fp32_sets_no_precision_flag(self, onnx_file, trt_mocks):
         trt, _cuda, engine, _context = trt_mocks
@@ -530,22 +530,20 @@ class TestOptimizationProfile:
 
 @pytest.mark.unit
 class TestInt8BuildFailure:
-    @patch("calbredge_protocol.tensorrt_adapter._make_calibrator")
-    def test_int8_exception_raises_clear_runtime_error(self, mock_calib, onnx_file, trt_mocks):
+    def test_int8_exception_raises_clear_runtime_error(self, onnx_file, trt_mocks, tmp_path):
         trt, _cuda, engine, _context = trt_mocks
         builder, *_ = _make_builder_mock(trt, engine)
         builder.build_serialized_network.side_effect = RuntimeError("quantizationBase")
 
-        adapter = TensorRTAdapter(precision="int8")
+        adapter = TensorRTAdapter(precision="int8", **calibration_kwargs(tmp_path))
         with pytest.raises(RuntimeError, match="INT8 engine build failed"):
             adapter.load_model(onnx_file)
 
-    @patch("calbredge_protocol.tensorrt_adapter._make_calibrator")
-    def test_int8_none_result_raises_clear_runtime_error(self, mock_calib, onnx_file, trt_mocks):
+    def test_int8_none_result_raises_clear_runtime_error(self, onnx_file, trt_mocks, tmp_path):
         trt, _cuda, engine, _context = trt_mocks
         _builder, *_ = _make_builder_mock(trt, engine, serialized_bytes=None)
 
-        adapter = TensorRTAdapter(precision="int8")
+        adapter = TensorRTAdapter(precision="int8", **calibration_kwargs(tmp_path))
         with pytest.raises(RuntimeError, match="INT8 engine build failed"):
             adapter.load_model(onnx_file)
 
@@ -583,14 +581,15 @@ class TestFastPrecisionRequired:
         [("fp16", "platform_has_fast_fp16", "FP16"), ("int8", "platform_has_fast_int8", "INT8")],
     )
     def test_refused_without_fast_support_and_nothing_is_built(
-        self, precision, attribute, name, onnx_file, trt_mocks
+        self, precision, attribute, name, onnx_file, trt_mocks, tmp_path
     ):
         trt, _cuda, engine, _context = trt_mocks
         builder, *_ = _make_builder_mock(trt, engine)
         setattr(builder, attribute, False)
+        kwargs = calibration_kwargs(tmp_path) if precision == "int8" else {}
 
         with pytest.raises(RuntimeError, match=f"no fast {name} support"):
-            TensorRTAdapter(precision=precision).load_model(onnx_file)
+            TensorRTAdapter(precision=precision, **kwargs).load_model(onnx_file)
 
         builder.create_network.assert_not_called()
         builder.build_serialized_network.assert_not_called()
@@ -848,13 +847,18 @@ class TestRunBenchmark:
 
 @pytest.mark.unit
 class TestTimedLoopOrder:
-    """The timed loop's order: warm-up untimed and synced first; then, per measured iteration,
-    t0, the host-to-device copies, execute, the device-to-host copies, stream sync, t1.
+    """The timed loop's order: the power sampler started first; warm-up untimed and synced; the
+    sampler's window opened; then, per measured iteration, t0, the host-to-device copies,
+    execute, the device-to-host copies, stream sync, t1; then the window closed and the sampler
+    stopped.
 
-    Records the order of the clock reads and the CUDA calls on fakes, with no change to the
-    adapter: the clock is the module's own ``time`` name, the CUDA calls are the mocks. Fails if
-    the sync moves after the timer stops, a copy leaves the timed region, or warm-up is timed
-    (each checked by mutating run_benchmark by hand when this test was written).
+    Records the order of the clock reads, the CUDA calls and the sampler's calls on fakes, with
+    no change to the adapter: the clock is the module's own ``time`` name, the CUDA calls are the
+    mocks, the sampler is a fake in place of the module's ``Ina3221WindowSampler``. Fails if the
+    sync moves after the timer stops, a copy leaves the timed region, or warm-up is timed; and
+    if the sampler starts after warm-up, the window opens before warm-up's sync or inside the
+    loop, closes before the last t1, or any sampler call falls between a t0 and its t1 (each
+    checked by mutating run_benchmark by hand when this test was written).
     """
 
     WARMUP = 2
@@ -881,23 +885,57 @@ class TestTimedLoopOrder:
             return float(next(ticks))
 
         monkeypatch.setattr(tensorrt_adapter, "time", types.SimpleNamespace(perf_counter=clock))
+        monkeypatch.setattr(tensorrt_adapter, "Ina3221WindowSampler", self._fake_sampler(events))
         cuda.memcpy_htod_async.side_effect = lambda *a, **k: events.append("htod")
         cuda.memcpy_dtoh_async.side_effect = lambda *a, **k: events.append("dtoh")
         context.execute_async_v3.side_effect = lambda *a, **k: events.append("exec")
         cuda.Stream.return_value.synchronize.side_effect = lambda *a, **k: events.append("sync")
         return events
 
+    @staticmethod
+    def _fake_sampler(events: list[str]):
+        """A stand-in for Ina3221WindowSampler that records its calls in ``events``."""
+        from calbredge_protocol.ina3221_sampler import WindowReading
+
+        class FakeSampler:
+            available = True
+            reason = None
+
+            def __init__(self, rail: str):
+                assert rail == "VDD_IN"
+
+            def start(self):
+                events.append("sampler_start")
+                return self
+
+            def mark_start(self):
+                events.append("mark_start")
+
+            def mark_end(self):
+                events.append("mark_end")
+
+            def stop(self):
+                events.append("sampler_stop")
+                return WindowReading(5.0, 5.0, 1.0, 10, 40.0, 40.0, 40.0)
+
+        return FakeSampler
+
     def _check(self, events, stats, inputs: int, outputs: int):
         iteration = ["t", *["htod"] * inputs, "exec", *["dtoh"] * outputs, "sync", "t"]
         warmup = [*["htod"] * inputs, *["exec"] * self.WARMUP, "sync"]
         first_t = events.index("t")
-        # 1. Warm-up is untimed and finished (synced) before the first timer read.
-        assert events[:first_t] == warmup
-        # 2. Every measured iteration: t0, copies in, execute, copies out, sync, t1.
-        assert events[first_t:] == iteration * self.MEASURED
-        # 3. No other clock reads.
+        last_t = len(events) - 1 - events[::-1].index("t")
+        # 1. The sampler starts before warm-up's first copy; warm-up is untimed and finished
+        #    (synced) before the window opens, and the window opens before the first timer read.
+        assert events[:first_t] == ["sampler_start", *warmup, "mark_start"]
+        # 2. Every measured iteration: t0, copies in, execute, copies out, sync, t1, with no
+        #    sampler call anywhere between the first t0 and the last t1.
+        assert events[first_t : last_t + 1] == iteration * self.MEASURED
+        # 3. After the last t1, the window closes, then the sampler stops.
+        assert events[last_t + 1 :] == ["mark_end", "sampler_stop"]
+        # 4. No other clock reads: two per iteration.
         assert events.count("t") == 2 * self.MEASURED
-        # 4. The samples are exactly those brackets (consecutive fake readings, 1 s apart).
+        # 5. The samples are exactly those brackets (consecutive fake readings, 1 s apart).
         assert stats.sample_count == self.MEASURED
         assert stats.samples_ms == (1000.0,) * self.MEASURED
 
@@ -927,6 +965,56 @@ class TestTimedLoopOrder:
         stats = adapter.run_benchmark({}, self._protocol())
 
         self._check(events, stats, inputs=2, outputs=2)
+
+    def test_the_timed_loop_never_calls_infer(self, onnx_file, trt_mocks, monkeypatch):
+        """infer() is for fidelity, outside the timed loop: run_benchmark never reaches it."""
+        _, cuda, _, context = trt_mocks
+        adapter = TensorRTAdapter()
+        adapter.load_model(onnx_file)
+        infer = MagicMock(side_effect=AssertionError("the timed loop called infer()"))
+        monkeypatch.setattr(adapter, "infer", infer)
+        events = self._record(adapter, cuda, context, monkeypatch)
+
+        stats = adapter.run_benchmark({}, self._protocol())
+
+        infer.assert_not_called()
+        self._check(events, stats, inputs=1, outputs=1)
+
+    def test_infer_leaves_the_timed_buffers_and_context_as_they_were(
+        self, onnx_file, trt_mocks, monkeypatch
+    ):
+        """A fidelity pass can never leave real data in what the timed loop reuses: after
+        infer() on real values, the timed host buffers hold the same values, the same arrays and
+        device buffers are bound, the timed context's tensor addresses are unchanged, and the
+        timed loop that follows keeps its order on the timed context alone."""
+        _, cuda, engine, context = trt_mocks
+        adapter = TensorRTAdapter()
+        adapter.load_model(onnx_file)
+        timed = {**adapter._input_buffers, **adapter._output_buffers}
+        values = {name: host.copy() for name, (host, _) in timed.items()}
+        bound = {name: (id(host), device) for name, (host, device) in timed.items()}
+        addresses = list(context.set_tensor_address.call_args_list)
+        infer_context = MagicMock(name="infer_context")
+        engine.create_execution_context.return_value = infer_context
+        cuda.memcpy_dtoh_async.side_effect = lambda host, device, stream: host.fill(3.0)
+
+        adapter.infer({"images": np.full((1, 3, 640, 640), 0.5, dtype=np.float32)})
+
+        timed_after = {**adapter._input_buffers, **adapter._output_buffers}
+        assert {n: (id(h), d) for n, (h, d) in timed_after.items()} == bound
+        for name, (host, _) in timed_after.items():
+            np.testing.assert_array_equal(host, values[name])
+        assert context.set_tensor_address.call_args_list == addresses
+        context.execute_async_v3.assert_not_called()
+
+        cuda.memcpy_htod_async.reset_mock()
+        events = self._record(adapter, cuda, context, monkeypatch)
+        stats = adapter.run_benchmark({}, self._protocol())
+
+        self._check(events, stats, inputs=1, outputs=1)
+        infer_context.execute_async_v3.assert_called_once()  # only infer()'s own call
+        for call in cuda.memcpy_htod_async.call_args_list:
+            assert call.args[1] is adapter._input_buffers["images"][0]
 
 
 @pytest.mark.unit
@@ -1020,50 +1108,8 @@ class TestTrtDtypeToNumpy:
 
 
 # ---------------------------------------------------------------------------
-# 13. _make_calibrator
+# 13. The INT8 calibrator: tests/open/test_tensorrt_calibration.py
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestMakeCalibrator:
-    def test_calibrator_get_batch_size_returns_1(self):
-        trt = _make_trt_mock()
-        cuda = _make_cuda_mock()
-        cal = _make_calibrator(
-            trt,
-            cuda,
-            input_shapes={"images": (1, 3, 224, 224)},
-            input_dtypes={"images": np.float32},
-            n_calib=3,
-        )
-        assert cal.get_batch_size() == 1
-
-    def test_calibrator_returns_none_after_n_batches(self):
-        trt = _make_trt_mock()
-        cuda = _make_cuda_mock()
-        n = 3
-        cal = _make_calibrator(
-            trt,
-            cuda,
-            input_shapes={"images": (1, 3, 4, 4)},
-            input_dtypes={"images": np.float32},
-            n_calib=n,
-        )
-        for _ in range(n):
-            result = cal.get_batch(["images"])
-            assert result is not None
-        assert cal.get_batch(["images"]) is None
-
-    def test_calibrator_read_calibration_cache_returns_none(self):
-        trt = _make_trt_mock()
-        cuda = _make_cuda_mock()
-        cal = _make_calibrator(
-            trt,
-            cuda,
-            input_shapes={"images": (1, 3, 4, 4)},
-            input_dtypes={"images": np.float32},
-        )
-        assert cal.read_calibration_cache() is None
 
 
 # ---------------------------------------------------------------------------

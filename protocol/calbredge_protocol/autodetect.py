@@ -1,6 +1,7 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from .adapters import RuntimeAdapter
 from .mock_adapter import MockRuntimeAdapter
@@ -20,7 +21,7 @@ _EXTENSION_TO_RUNTIME: dict[str, str] = {
 # Maps canonical runtime name to a zero-argument factory that returns a fresh
 # adapter instance.  Class types are valid factories (calling them invokes
 # __init__); functools.partial is used for precision-qualified TensorRT variants.
-_RUNTIME_TO_ADAPTER: dict[str, Callable[[], RuntimeAdapter]] = {
+_RUNTIME_TO_ADAPTER: dict[str, Callable[..., RuntimeAdapter]] = {
     "onnxruntime": ONNXRuntimeAdapter,
     "tensorrt": TensorRTAdapter,  # defaults to fp32
     "tensorrt-fp32": partial(TensorRTAdapter, precision="fp32"),
@@ -70,13 +71,21 @@ def detect_runtime(model_path: str | Path) -> str:
     return _EXTENSION_TO_RUNTIME[ext]
 
 
-def get_adapter(runtime: str) -> RuntimeAdapter:
+def get_adapter(
+    runtime: str,
+    *,
+    calibration_images: str | Path | None = None,
+    calibration_preprocessing: Mapping[str, Any] | None = None,
+) -> RuntimeAdapter:
     """Return a fresh RuntimeAdapter instance for the given runtime name.
 
     Args:
         runtime: Canonical runtime name, as returned by :func:`detect_runtime`
                  or supplied directly by the caller (e.g. from a CLI flag).
                  Case-sensitive.
+        calibration_images, calibration_preprocessing: The INT8 calibration folder and its
+                 declared preprocessing, passed to the TensorRT adapter only; refused for
+                 any other runtime (the TensorRT adapter refuses them for FP16 and FP32).
 
     Returns:
         A new, unloaded :class:`~protocol.adapters.RuntimeAdapter` instance
@@ -107,4 +116,18 @@ def get_adapter(runtime: str) -> RuntimeAdapter:
     if runtime not in _RUNTIME_TO_ADAPTER:
         available = ", ".join(sorted(_RUNTIME_TO_ADAPTER.keys()))
         raise ValueError(f"Unknown runtime {runtime!r}. Available runtimes: {available}")
-    return _RUNTIME_TO_ADAPTER[runtime]()
+    calibration = {
+        key: value
+        for key, value in (
+            ("calibration_images", calibration_images),
+            ("calibration_preprocessing", calibration_preprocessing),
+        )
+        if value is not None
+    }
+    if not calibration:
+        return _RUNTIME_TO_ADAPTER[runtime]()
+    if not runtime.startswith("tensorrt"):
+        raise ValueError(
+            f"calibration images are for TensorRT INT8 (tensorrt-int8), not {runtime!r}"
+        )
+    return _RUNTIME_TO_ADAPTER[runtime](**calibration)

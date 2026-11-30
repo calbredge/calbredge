@@ -43,8 +43,25 @@ def resolve_input_profile(
     Static dimensions come from the model. A dynamic dimension (a symbolic
     name, or a non-positive value) takes the protocol shape's value at that
     position, else 1. min = opt = max: engines are built for one shape.
+
+    Raises:
+        ValueError: If the protocol's shape has another rank than the first input, or
+            differs from one of its static dimensions: the engine would be built for the
+            model's shape while the protocol names another.
     """
     protocol_shape = protocol_input_shape or []
+    if protocol_input_shape is not None and input_signature:
+        first = input_signature[0]
+        dims = list(first["shape"])
+        static = [isinstance(d, int) and d > 0 for d in dims]
+        if len(dims) != len(protocol_shape) or any(
+            s and d != p for d, s, p in zip(dims, static, protocol_shape, strict=False)
+        ):
+            raise ValueError(
+                f"The protocol's input_shape {list(protocol_shape)} differs from the model's "
+                f"input {first['name']!r}, {dims}; TensorRT would build the engine for the "
+                "model's static dimensions. Use a protocol whose input_shape matches them."
+            )
     profile: dict[str, dict[str, list[int]]] = {}
     for spec in input_signature:
         shape = [

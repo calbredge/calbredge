@@ -1,6 +1,8 @@
+import contextlib
 import importlib.metadata
 import inspect
 import json
+import os
 import sys
 import warnings
 from importlib.resources import as_file, files
@@ -20,7 +22,7 @@ from calbredge.debug import format_convert_debug_block, format_run_debug_block
 from calbredge.fingerprint import compute_hardware_id
 from calbredge.hasher import compute_model_hash
 from calbredge import result_builder
-from calbredge.onnx_contract import load_graph_contract
+from calbredge.onnx_contract import InputShapeMismatch, bind_input_shape, load_graph_contract
 from calbredge.result_builder import build_result_v2
 from calbredge.uploader import save_result_locally, upload_or_save
 from calbredge_protocol import (
@@ -31,7 +33,10 @@ from calbredge_protocol import (
     load_protocol,
 )
 from calbredge_protocol.autodetect import detect_runtime, get_adapter
+from calbredge_protocol.bundled import bundled_protocol_path, matching_bundled_protocol
+from calbredge_protocol.canonical import runtime_family
 from calbredge_protocol.derive_v2 import UNDETERMINED_REASON, clocks_pinned
+from calbredge_protocol.rknn_adapter import InputShapeRefused
 
 # Name of the canonical v1.0 protocol, shipped as package data of
 # protocol.protocols (see protocol/pyproject.toml's [tool.setuptools.package-data]).
@@ -202,6 +207,64 @@ def _load_protocol_or_default(protocol_path: Path | None) -> BenchmarkProtocol:
     return load_protocol(protocol_path)
 
 
+def _protocol_shape_refusal(
+    exc: InputShapeMismatch, *, protocol_label: str, model: Path, input_name: str
+) -> str:
+    """The refusal for a protocol shape that contradicts the model: both shapes, the
+    dimensions, the protocol file, and the bundled protocol with the model's shape if any."""
+    if exc.clashes:
+        where = "dimensions" if len(exc.clashes) > 1 else "dimension"
+        detail = f"at {where} {', '.join(str(j) for j in exc.clashes)}, which the model fixes"
+    else:
+        detail = (
+            f"with {len(exc.protocol_shape)} dimensions where the model has {len(exc.model_dims)}"
+        )
+    match = matching_bundled_protocol(
+        ["dynamic" if not isinstance(d, int) or d <= 0 else d for d in exc.model_dims]
+    )
+    fix = (
+        f"Use --protocol {bundled_protocol_path(match[0])}, the bundled protocol with the "
+        f"model's shape {match[1]}, or another protocol whose input_shape matches the model."
+        if match is not None
+        else "Use a protocol whose input_shape matches the model's."
+    )
+    return (
+        f"The protocol {protocol_label} has input_shape {exc.protocol_shape}, which differs "
+        f"from {model.name}'s input {input_name!r}, {exc.model_dims}, {detail}. Nothing was "
+        f"loaded or measured. {fix}"
+    )
+
+
+@contextlib.contextmanager
+def _stdout_to_stderr():
+    """Send everything written to file descriptor 1 to fd 2 for the duration.
+
+    An adapter's print() and a native runtime's own logging (librknnrt, TensorRT's logger)
+    write to fd 1 directly, which no Python-level redirect reaches. Python's buffer and C's
+    stdio are flushed on both sides of the swap so nothing lands on the wrong side.
+    """
+    sys.stdout.flush()
+    saved = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        yield
+    finally:
+        sys.stdout.flush()
+        _fflush_c_stdio()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def _fflush_c_stdio() -> None:
+    """fflush(NULL) through libc, best effort: without it only Python's buffers are flushed."""
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).fflush(None)
+    except (OSError, AttributeError):
+        pass
+
+
 def _execute_benchmark(
     *,
     model: Path,
@@ -211,6 +274,7 @@ def _execute_benchmark(
     cpu_affinity: str,
     state: dict,
     echo=click.echo,
+    calibration: dict | None = None,
 ) -> BenchmarkResult:
     """Run one full benchmark pass and return the assembled BenchmarkResult.
 
@@ -236,6 +300,11 @@ def _execute_benchmark(
     code did — `run`'s `--debug` block and its `adapter.unload()` on a
     mid-run failure both depend on it.
 
+    `calibration` is a TensorRT INT8 candidate's ``calibration_images`` and
+    ``calibration_preprocessing``, passed to its adapter, which calibrates on
+    them at the engine build; get_adapter refuses them for any other runtime.
+    They never reach the timed loop, whose inputs stay the random buffers below.
+
     Raises whatever the underlying steps raise (ValueError, FileNotFoundError,
     NotImplementedError, or any adapter-specific exception) — callers decide
     how to present those; this function does not catch or reinterpret them.
@@ -260,8 +329,8 @@ def _execute_benchmark(
             cap = affinity_record.get("capacity")
             cap_str = f" (cap {cap})" if cap is not None else ""
             echo(
-                f"CPU affinity: pinned to {cpu_affinity} cores [{cores_str}]{cap_str} "
-                "— reproducible; for un-pinned deployment estimate re-run with "
+                f"CPU affinity: pinned to {cpu_affinity} cores [{cores_str}]{cap_str}: "
+                "reproducible; for un-pinned deployment estimate re-run with "
                 "--cpu-affinity none"
             )
         else:
@@ -283,8 +352,8 @@ def _execute_benchmark(
     state["resolved_runtime"] = resolved_runtime
     echo(f"Runtime:  {resolved_runtime}")
 
-    # 2. Get adapter instance
-    adapter = get_adapter(resolved_runtime)
+    # 2. Get adapter instance (an INT8 TensorRT adapter with its calibration images)
+    adapter = get_adapter(resolved_runtime, **(calibration or {}))
     state["adapter"] = adapter
 
     # 3. Load protocol. A bare path materializes as-is; the packaged
@@ -324,30 +393,65 @@ def _execute_benchmark(
     hardware_id = compute_hardware_id(metadata)
     state["hardware_id"] = hardware_id
 
+    # 6b. The protocol's input shape against the model's, before anything is loaded. The
+    # contract is cached, so a cache hit never re-parses a large model. An RKNN model is
+    # checked by its adapter against the loaded model's input and the build record, since
+    # a model converted from NHWC takes the transposed layout of its ONNX.
+    protocol_label = str(protocol_path) if protocol_path is not None else _DEFAULT_PROTOCOL_NAME
+    builds_engine = "model_hash" in inspect.signature(adapter.load_model).parameters
+    try:
+        contract = load_graph_contract(
+            model, model_hash, result_builder.DEFAULT_CONTRACT_CACHE_DIR
+        )[0]
+    except Exception:
+        # TensorRT's build key needs the contract, so its failure stops the run here, as
+        # before. Any other runtime loads the file itself, and refuses one it can't read.
+        if builds_engine:
+            raise
+        contract = None
+    is_rknn = runtime_family(resolved_runtime) == "rknn"
+    state["input_shape"] = None
+    state["input_shape_authority"] = None
+    if contract is not None and not is_rknn:
+        try:
+            bind_input_shape(contract.primary_input_dims, protocol.input_shape)
+        except InputShapeMismatch as exc:
+            raise ValueError(
+                _protocol_shape_refusal(
+                    exc,
+                    protocol_label=protocol_label,
+                    model=model,
+                    input_name=contract.io_signature["inputs"][0]["name"],
+                )
+            ) from exc
+        state["input_shape_authority"] = "onnx_graph"
+
     # 7. Load model
     echo("Loading model …")
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*")
         # Pass input_shape for TRT adapters so _build_engine can resolve
         # dynamic dims when creating the optimization profile.
-        if "model_hash" in inspect.signature(adapter.load_model).parameters:
-            # Content-addressed engine cache (TensorRT): the build key needs the
-            # model's hash and input signature. The signature comes from the
-            # cached ONNX contract, so a cache hit never re-parses a large model,
-            # and a miss parses it before any engine is loaded.
-            contract, _ = load_graph_contract(
-                model, model_hash, result_builder.DEFAULT_CONTRACT_CACHE_DIR
-            )
-            adapter.load_model(
-                model,
-                input_shape=protocol.input_shape,
-                model_hash=model_hash,
-                input_signature=contract.io_signature["inputs"],
-            )
-        elif hasattr(adapter, "_precision"):
-            adapter.load_model(model, input_shape=protocol.input_shape)
-        else:
-            adapter.load_model(model)
+        try:
+            if builds_engine and contract is not None:
+                # Content-addressed engine cache (TensorRT): the build key needs the
+                # model's hash and input signature, from the contract above.
+                adapter.load_model(
+                    model,
+                    input_shape=protocol.input_shape,
+                    model_hash=model_hash,
+                    input_signature=contract.io_signature["inputs"],
+                )
+            elif hasattr(adapter, "_precision"):
+                adapter.load_model(model, input_shape=protocol.input_shape)
+            else:
+                adapter.load_model(model)
+        except InputShapeRefused as exc:
+            raise ValueError(f"{exc} The protocol is {protocol_label}.") from exc
+    if is_rknn:
+        # The shape fed is the protocol's; the adapter says what it was checked against.
+        state["input_shape"] = list(protocol.input_shape)
+        state["input_shape_authority"] = getattr(adapter, "_input_shape_authority", None)
 
     # 8. Build synthetic inputs
     input_name = (
@@ -459,17 +563,29 @@ def _hardware_summary_lines(
             lines.append(f"  Power:   {', '.join(watts)} ({_POST_LOOP_POWER_NOTE})")
         return lines + _non_power_summary_lines(hm)
 
-    # Power line: only if at least one power field is set
+    # Power line: only if at least one power field is set. Rounded for the console only (W to
+    # 2 decimals, J/inference to 4), as the provisional line is; the recorded values are not.
     power_parts: list[str] = []
     if hm.watts_average is not None:
-        power_parts.append(f"{hm.watts_average}W avg")
+        power_parts.append(f"{hm.watts_average:.2f} W avg")
     if hm.watts_peak is not None:
-        power_parts.append(f"{hm.watts_peak}W peak")
+        power_parts.append(f"{hm.watts_peak:.2f} W peak")
     if hm.joules_per_inference is not None:
-        power_parts.append(f"{hm.joules_per_inference}J/inference")
+        power_parts.append(f"{hm.joules_per_inference:.4f} J/inference")
     if power_parts:
         lines.append(f"  Power:   {' · '.join(power_parts)}")
     return lines + _non_power_summary_lines(hm)
+
+
+def _missing_power_line(hm: HardwareMetrics | None, runtime: str) -> str | None:
+    """The summary's Power line when the run measured no power, saying why; None if it did."""
+    if hm is not None and (hm.watts_average is not None or hm.watts_peak is not None):
+        return None
+    if runtime_family(runtime) == "rknn":
+        reason = "no external meter was read (none attached, or pyusb is missing)"
+    else:
+        reason = "this host has no power telemetry Calbredge reads"
+    return f"  Power       not measured: {reason}; see `calbredge doctor`"
 
 
 def _non_power_summary_lines(hm: HardwareMetrics) -> list[str]:
@@ -548,6 +664,18 @@ class _PluginGroup(click.Group):
     plugin of the same name.
     """
 
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """List each command with its whole first sentence, wrapped, instead of Click's
+        width-limited one, which cut most of them off mid-sentence."""
+        rows = []
+        for name in self.list_commands(ctx):
+            command = self.get_command(ctx, name)
+            if command is not None and not command.hidden:
+                rows.append((name, command.get_short_help_str(limit=1000)))
+        if rows:
+            with formatter.section("Commands"):
+                formatter.write_dl(rows)
+
     def _plugins(self) -> dict[str, importlib.metadata.EntryPoint]:
         return {
             ep.name: ep for ep in importlib.metadata.entry_points(group=COMMANDS_ENTRY_POINT_GROUP)
@@ -585,8 +713,9 @@ class _PluginGroup(click.Group):
 def main() -> None:
     """Calbredge: measure AI model inference on edge hardware.
 
-    Measure a model's inference latency under a fixed protocol, and convert
-    models for the target.
+    Measure a model's inference latency under a fixed protocol, with power and clock state
+    where the target can read them; convert models for the target; and check that a host
+    is ready to measure.
     """
 
 
@@ -607,6 +736,8 @@ def _build_run_v2(state: dict, result: BenchmarkResult, model: Path) -> tuple[di
         cwd=Path.cwd(),
         engine_build=state.get("engine_build"),
         engine_io=state.get("engine_io"),
+        input_shape=state.get("input_shape"),
+        input_shape_authority=state.get("input_shape_authority"),
     )
 
 
@@ -734,7 +865,7 @@ _BUNDLE_DIR_HELP = (
     default=False,
     help=(
         "Run in fully offline mode. This process will make zero network calls. "
-        "Results are saved locally to ~/.calbredge/results/ and printed to stdout. "
+        "Results are saved locally to ~/.calbredge/results/ (printed with --json). "
         "Use this mode to verify the agent collects no data and sends nothing externally. "
         "Network monitoring tools will confirm no outbound connections. "
         "Takes precedence over --upload if both are provided. "
@@ -758,7 +889,7 @@ _BUNDLE_DIR_HELP = (
     default="big",
     show_default=True,
     help=(
-        "CPU cores to pin the benchmark process to: 'big' (default — pins to "
+        "CPU cores to pin the benchmark process to: 'big' (the default: pins to "
         "the highest-capacity cluster on detected big.LITTLE ARM, no-ops on "
         "homogeneous CPUs), 'little', 'none' (no pin), or a comma-separated "
         "core-id list (e.g. '4,5,6,7'). Applied before the model loads so "
@@ -774,6 +905,36 @@ _BUNDLE_DIR_HELP = (
     help=_BUNDLE_DIR_HELP,
 )
 @click.option("--no-bundle", is_flag=True, default=False, help="Do not write a v2 run bundle.")
+@click.option(
+    "--calibration-images",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help=(
+        "TensorRT INT8 only: a folder of your own images to calibrate on (50 or more; 300 or "
+        "more recommended). Default: the project's calibration_images."
+    ),
+)
+@click.option(
+    "--preprocessing",
+    "preprocessing_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "TensorRT INT8 only: a YAML file declaring how an image becomes a model input "
+        "(channel_order, layout, resize, mean, std). None is assumed. Default: the project's "
+        "preprocessing."
+    ),
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help=(
+        "Print the result as one JSON document on stdout, and everything else on stderr. "
+        "Without it the result is saved, and the summary printed, but the JSON isn't."
+    ),
+)
 def run_benchmark(
     model: Path,
     runtime: str | None,
@@ -787,10 +948,19 @@ def run_benchmark(
     cpu_affinity: str,
     bundle_dir: Path | None,
     no_bundle: bool,
+    calibration_images: Path | None = None,
+    preprocessing_path: Path | None = None,
+    as_json: bool = False,
 ) -> None:
     """Run an inference benchmark on a model file."""
+
+    # With --json, stdout is exactly the result document: every other line goes to stderr,
+    # and so does whatever an adapter or a native runtime prints (_stdout_to_stderr).
+    def say(message: str = "") -> None:
+        click.echo(message, err=as_json)
+
     if offline:
-        click.echo("Running in OFFLINE mode — no network calls will be made.")
+        say("Running in OFFLINE mode: no network calls will be made.")
         if upload:
             click.echo(
                 "Warning: --upload was provided but is ignored because --offline takes precedence.",
@@ -809,7 +979,7 @@ def run_benchmark(
 
     def _logged_echo(message: str) -> None:
         log_lines.append(message)
-        click.echo(message)
+        say(message)
 
     try:
         # 0. Merge CLI flags with config file (CLI always wins)
@@ -822,17 +992,22 @@ def run_benchmark(
             model_label = _cfg.get("model_label")
         if runtime is None:
             runtime = _cfg.get("default_runtime")
+        calibration = _run_calibration(
+            runtime, calibration_images, preprocessing_path, echo=_logged_echo
+        )
 
         # 0b-11. Measurement core, shared with `gate` — see _execute_benchmark.
-        result = _execute_benchmark(
-            model=model,
-            runtime=runtime,
-            protocol_path=protocol_path,
-            model_label=model_label,
-            cpu_affinity=cpu_affinity,
-            state=state,
-            echo=_logged_echo,
-        )
+        with _stdout_to_stderr() if as_json else contextlib.nullcontext():
+            result = _execute_benchmark(
+                model=model,
+                runtime=runtime,
+                protocol_path=protocol_path,
+                model_label=model_label,
+                cpu_affinity=cpu_affinity,
+                state=state,
+                echo=_logged_echo,
+                calibration=calibration,
+            )
         adapter = state["adapter"]
         resolved_runtime = state["resolved_runtime"]
         stats = state["stats"]
@@ -840,9 +1015,8 @@ def run_benchmark(
         run_status: str = state.get("run_status", "stable")
         run_status_reason: str | None = state.get("run_status_reason")
 
-        # 12. Print JSON for dry-run / offline
+        # 12. Save locally for dry-run / offline
         if dry_run or offline:
-            click.echo(result.model_dump_json(indent=2))
             save_result_locally(result)
 
         # 13. Upload or save
@@ -859,42 +1033,47 @@ def run_benchmark(
             providers = adapter.session.get_providers()
             providers_line = ", ".join(providers)
 
-        click.echo("")
-        click.echo("─" * 52)
-        click.echo("  Calbredge Result Summary")
-        click.echo("─" * 52)
-        click.echo(f"  Model       {model.name}")
-        click.echo(f"  Runtime     {resolved_runtime}")
+        say("")
+        say("─" * 52)
+        say("  Calbredge Result Summary")
+        say("─" * 52)
+        say(f"  Model       {model.name}")
+        say(f"  Runtime     {resolved_runtime}")
         if providers_line:
-            click.echo(f"  Providers   {providers_line}")
-        click.echo(f"  p50         {stats.p50_ms:.2f} ms")
-        click.echo(f"  p90         {stats.p90_ms:.2f} ms")
-        click.echo(f"  p99         {stats.p99_ms:.2f} ms")
-        click.echo(f"  Throughput  {throughput:.1f} img/s")
+            say(f"  Providers   {providers_line}")
+        say(f"  p50         {stats.p50_ms:.2f} ms")
+        say(f"  p90         {stats.p90_ms:.2f} ms")
+        say(f"  p99         {stats.p99_ms:.2f} ms")
+        say(f"  Throughput  {throughput:.1f} img/s")
         if run_status == "stable":
-            click.echo("  Status      stable")
+            say("  Status      stable")
         else:
-            suffix = f" — {run_status_reason}" if run_status_reason else ""
+            suffix = f" ({run_status_reason})" if run_status_reason else ""
             label = click.style(
                 f"{run_status}{suffix}", fg="yellow" if run_status == "inconclusive" else "red"
             )
-            click.echo(f"  Status      {label}")
-        click.echo(_clock_summary_line(Path("/")))
-        click.echo(f"  hardware_id {result.hardware_id[:16]}…")
-        click.echo(f"  run_id      {result.run_id}")
+            say(f"  Status      {label}")
+        say(_clock_summary_line(Path("/")))
+        missing_power = _missing_power_line(result.hardware_metrics, resolved_runtime)
+        if missing_power is not None:
+            say(missing_power)
+        say(f"  hardware_id {result.hardware_id[:16]}…")
+        say(f"  run_id      {result.run_id}")
         if dry_run or offline:
-            click.echo(f"  Saved       ~/.calbredge/results/{result.run_id}.json")
+            say(f"  Saved       ~/.calbredge/results/{result.run_id}.json")
         else:
-            click.echo(f"  Result      {destination}")
-        click.echo("─" * 52)
+            say(f"  Result      {destination}")
+        say("─" * 52)
 
         hw_lines = _hardware_summary_lines(result.hardware_metrics, state.get("telemetry_boundary"))
         if hw_lines:
-            click.echo("  Hardware Metrics")
-            click.echo("─" * 52)
+            say("  Hardware Metrics")
+            say("─" * 52)
             for line in hw_lines:
-                click.echo(line)
-            click.echo("─" * 52)
+                say(line)
+            say("─" * 52)
+        if as_json:
+            click.echo(result.model_dump_json(indent=2))
         finished = result
 
     except NotImplementedError:
@@ -960,6 +1139,263 @@ def run_benchmark(
             click.echo(block)
 
 
+# ─── calibration and fidelity images ─────────────────────────────────────────
+
+
+def _read_preprocessing(path: Path) -> dict:
+    """A --preprocessing file: a YAML mapping (image_inputs.py checks its fields)."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise click.UsageError(f"could not read --preprocessing {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise click.UsageError(f"--preprocessing {path} must be a YAML mapping")
+    return data
+
+
+def _nearest_project():
+    """The project above the current directory, or None; a project that won't load is an error."""
+    from calbredge.project import ProjectError, find_project_file, read_project
+
+    try:
+        file = find_project_file()
+    except ProjectError:
+        return None
+    try:
+        return read_project(file)
+    except ProjectError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _run_calibration(
+    runtime: str | None,
+    images: Path | None,
+    preprocessing_path: Path | None,
+    *,
+    echo=click.echo,
+) -> dict:
+    """`run`'s INT8 calibration inputs: each flag, else the project's value (INT8 only).
+
+    For another runtime a flag is passed through, and refused by get_adapter; the project's
+    values are never read for it.
+    """
+    preprocessing = _read_preprocessing(preprocessing_path) if preprocessing_path else None
+    sources = {"images": "flag", "preprocessing": "flag"}
+    if runtime == "tensorrt-int8" and (images is None or preprocessing is None):
+        project = _nearest_project()
+        if project is not None:
+            if images is None and project.calibration_images is not None:
+                images = project.path(project.calibration_images)
+                sources["images"] = "project"
+            if preprocessing is None and project.preprocessing is not None:
+                preprocessing = project.preprocessing
+                sources["preprocessing"] = "project"
+    calibration = {
+        key: value
+        for key, value in (
+            ("calibration_images", images),
+            ("calibration_preprocessing", preprocessing),
+        )
+        if value is not None
+    }
+    if runtime == "tensorrt-int8" and calibration:
+        echo(
+            f"Calibration: {images if images is not None else 'no folder'} "
+            f"({sources['images'] if images is not None else 'none'}), preprocessing "
+            f"{sources['preprocessing'] if preprocessing is not None else 'none'}"
+        )
+    return calibration
+
+
+@main.command("fidelity", cls=_SpacedCommand)
+@click.option(
+    "--model",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The candidate's ONNX model. Default: the project's model.",
+)
+@click.option(
+    "--runtime",
+    default=None,
+    help="tensorrt-fp32, tensorrt-fp16 or tensorrt-int8. Default: the project's target runtime.",
+)
+@click.option(
+    "--protocol",
+    "protocol_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The protocol the engine is built for. Default: the project's protocol.",
+)
+@click.option(
+    "--preprocessing",
+    "preprocessing_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "A YAML file declaring how an image becomes a model input. None is assumed. "
+        "Default: the project's preprocessing."
+    ),
+)
+@click.option(
+    "--fidelity-images",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help=(
+        "A folder of your own images to measure on (200 or more; 500 or more recommended), "
+        "none of them a calibration image. Default: the project's fidelity_images."
+    ),
+)
+@click.option(
+    "--calibration-images",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="An INT8 candidate's calibration folder. Default: the project's calibration_images.",
+)
+@click.option(
+    "--task",
+    type=click.Choice(["classifier", "yolov8_detector"]),
+    default=None,
+    help="The model's task, as you declare it. Default: the project's fidelity.task.",
+)
+@click.option("--score-threshold", type=float, default=None, help="yolov8_detector only.")
+@click.option("--nms-iou", type=float, default=None, help="yolov8_detector only.")
+@click.option("--presence-min-images", type=int, default=None, help="yolov8_detector only.")
+@click.option(
+    "--reference-cache",
+    default=None,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Where the FP32 reference outputs are cached. Default: ~/.calbredge/fidelity-reference.",
+)
+@click.option(
+    "--output",
+    default=None,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help=(
+        "Where to write the fidelity evidence. Default, in a project: "
+        ".calbredge/fidelity/<runtime>.json, and the project's fidelity_evidence points at it."
+    ),
+)
+def fidelity_cmd(
+    model: Path | None,
+    runtime: str | None,
+    protocol_path: Path | None,
+    preprocessing_path: Path | None,
+    fidelity_images: Path | None,
+    calibration_images: Path | None,
+    task: str | None,
+    score_threshold: float | None,
+    nms_iou: float | None,
+    presence_min_images: int | None,
+    reference_cache: Path | None,
+    output: Path | None,
+) -> None:
+    """Measure a TensorRT candidate's output fidelity against the FP32 reference.
+
+    The reference is the original ONNX graph run by ONNX Runtime on the CPU in FP32, over the
+    same images, cached per machine. The candidate's engine runs each image untimed, outside
+    the timed loop. Writes fidelity evidence for `calbredge gate` to judge.
+    """
+    from calbredge.fidelity import (
+        FidelityError,
+        FidelityRequest,
+        measure_fidelity,
+        write_evidence,
+    )
+    from calbredge.project import PROJECT_DIR, ProjectError, update_project
+    from calbredge_protocol.fidelity_reference import FidelityReferenceError
+    from calbredge_protocol.image_inputs import ImageInputError
+
+    project = _nearest_project()
+
+    def pick(value, project_value, name: str):
+        if value is not None:
+            return value
+        if project_value is not None:
+            return project_value
+        raise click.UsageError(f"give {name}, or run inside a project that sets it")
+
+    declared = (project.fidelity if project else None) or {}
+    model = pick(model, project.path(project.model) if project else None, "--model")
+    runtime = pick(runtime, project.target.runtime if project else None, "--runtime")
+    if protocol_path is None and project is not None:
+        protocol_path = project.path(project.protocol)
+    preprocessing = pick(
+        _read_preprocessing(preprocessing_path) if preprocessing_path else None,
+        project.preprocessing if project else None,
+        "--preprocessing",
+    )
+    fidelity_images = pick(
+        fidelity_images,
+        project.path(project.fidelity_images) if project and project.fidelity_images else None,
+        "--fidelity-images",
+    )
+    if calibration_images is None and project is not None and project.calibration_images:
+        calibration_images = project.path(project.calibration_images)
+    task = str(pick(task, declared.get("task"), "--task"))
+    detection = None
+    if task == "yolov8_detector":
+        detection = {
+            "score_threshold": score_threshold
+            if score_threshold is not None
+            else declared.get("score_threshold"),
+            "nms_iou": nms_iou if nms_iou is not None else declared.get("nms_iou"),
+            "presence_min_images": presence_min_images
+            if presence_min_images is not None
+            else declared.get("presence_min_images"),
+        }
+        missing = [f"--{k.replace('_', '-')}" for k, v in detection.items() if v is None]
+        if missing:
+            raise click.UsageError(
+                f"a yolov8_detector needs {', '.join(missing)} (or the project's fidelity "
+                "block); none has a default"
+            )
+    elif any(v is not None for v in (score_threshold, nms_iou, presence_min_images)):
+        raise click.UsageError(
+            "--score-threshold, --nms-iou and --presence-min-images are for yolov8_detector only"
+        )
+    if runtime != "tensorrt-int8":
+        calibration_images = None  # an FP16 or FP32 engine is not calibrated
+    if output is None:
+        if project is None:
+            raise click.UsageError("give --output, or run inside a project")
+        output = project.root / PROJECT_DIR / "fidelity" / f"{runtime}.json"
+
+    request = FidelityRequest(
+        model=model,
+        runtime=runtime,
+        protocol=_load_protocol_or_default(protocol_path),
+        preprocessing=preprocessing,
+        fidelity_images=fidelity_images,
+        calibration_images=calibration_images,
+        task=task,
+        detection=detection,
+        reference_cache=reference_cache,
+    )
+    try:
+        result = measure_fidelity(request, echo=click.echo)
+    except (FidelityError, FidelityReferenceError, ImageInputError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    write_evidence(result.evidence, output)
+    metrics = result.evidence.metrics.model_dump()
+    click.echo("")
+    click.echo(f"  Task            {task}, n {result.evidence.n}")
+    for name, value in metrics.items():
+        click.echo(f"  {name:<15} {value}")
+    click.echo(f"  Image set       {result.image_set_digest}")
+    click.echo(f"  Evidence        {output} (digest {result.evidence.digest[:16]})")
+    if project is not None and output.resolve().is_relative_to(project.root.resolve()):
+        relative = output.resolve().relative_to(project.root.resolve()).as_posix()
+        try:
+            update_project(project.file, fidelity_evidence=relative)
+        except ProjectError as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"  Project         fidelity_evidence: {relative}")
+    click.echo(
+        "  The gate's policy bounds it with fidelity_task, fidelity_image_set_digest (the image "
+        "set above) and its thresholds."
+    )
+
+
 # ─── config subcommand ───────────────────────────────────────────────────────
 
 
@@ -995,12 +1431,12 @@ def run_benchmark(
 def inspect_cmd(
     model: Path, runtime: str | None, protocol_path: Path | None, cpu_affinity: str
 ) -> None:
-    """Print the v2 candidate/target/protocol fields for this host and model as JSON.
+    """Show what a run of this model would record about it, this host and the protocol.
 
-    Read-only: no model is loaded into a runtime, nothing is benchmarked,
-    pinned or uploaded, and ~/.calbredge/config.yaml is not read. Fields a
-    run only sets while measuring are null and listed under
-    inspect.not_collected. Stdout is exactly one JSON document.
+    The candidate, target and protocol fields of a v2 result, as one JSON document on stdout,
+    without measuring: no model is loaded into a runtime, nothing is benchmarked, pinned or
+    uploaded, and ~/.calbredge/config.yaml is not read. Fields a run only sets while measuring
+    are null and listed under inspect.not_collected.
     """
     from calbredge.inspect_v2 import inspect_model
 
@@ -1276,7 +1712,7 @@ def config_cmd(api_key: str | None, upload_url: str | None) -> None:
         "Skip the general layout-agnostic conversion validator that normally "
         "runs after the detection-presence check for --framework rknn. It adds "
         "a full onnxruntime inference pass plus a second RKNN simulator pass "
-        "to every conversion — skip only for fast dev-loop iteration, never "
+        "to every conversion; skip only for fast dev-loop iteration, never "
         "for a build you intend to trust. Only used with --framework rknn."
     ),
 )

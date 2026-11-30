@@ -128,6 +128,7 @@ class Outcome:
     runtime: str = ""
     converted_model: str = ""  # RKNN: the .rknn beside the model, to commit with its record
     hooks: list[InitHook] = field(default_factory=list)
+    starter: str = ""  # the commented-out starter preprocessing written to project.yaml, if any
 
 
 # --- the repository -----------------------------------------------------------------------
@@ -209,6 +210,69 @@ def model_input_dims(model: Path) -> list[int | str]:
             "Write a protocol for it and pass --protocol."
         )
     return list(contract.primary_input_dims)
+
+
+# A YOLOv8 detector's usual preprocessing and fidelity task, written to project.yaml commented
+# out: nothing is declared until the user checks and uncomments it.
+YOLOV8_STARTER = """\
+# Starter preprocessing for a YOLOv8 detector (an Ultralytics export: letterbox at 114, RGB,
+# pixels divided by 255). Nothing here is declared: check it matches how your model was trained,
+# then uncomment it and set schema_version to "2" above. The fidelity parameters are suggested
+# starting values; your policy must set the same ones. See `calbredge fidelity --help`.
+# preprocessing:
+#   channel_order: rgb
+#   layout: nchw
+#   resize: letterbox
+#   pad_value: 114
+#   mean: [0, 0, 0]
+#   std: [255, 255, 255]
+# calibration_images: null    # a folder of your own images, for INT8
+# fidelity_images: null       # another folder, sharing no image with the calibration one
+# fidelity:
+#   task: yolov8_detector
+#   score_threshold: 0.25
+#   nms_iou: 0.45
+#   presence_min_images: 5
+"""
+
+
+def int8_how_to(model: str) -> str:
+    """Why init refuses TensorRT INT8, and the commands that set it up instead."""
+    return (
+        "init measures the model with no images, and TensorRT INT8 calibrates on yours, so "
+        "init can't set it up. Run init with --runtime tensorrt-fp16; in "
+        ".calbredge/project.yaml set the target's runtime to tensorrt-int8; then run "
+        f"`calbredge run --model {model} --runtime tensorrt-int8 --protocol "
+        ".calbredge/protocol.yaml --calibration-images <folder> --preprocessing <file> "
+        "--offline` and `calbredge baseline approve`."
+    )
+
+
+def yolov8_starter(model: Path) -> str:
+    """The commented-out YOLOv8 starter if the model is a YOLOv8 detector export, else "".
+
+    A YOLOv8 detector is recognised by Ultralytics' ``names`` and ``stride`` metadata and one
+    output of shape (1, 4 + the number of names, anchors). Anything else gets no starter.
+    """
+    import ast
+
+    from calbredge_protocol.graph_variant import load_graph
+
+    try:
+        graph = load_graph(model)
+        meta = {prop.key: prop.value for prop in graph.metadata_props}
+        names = ast.literal_eval(meta["names"]) if "stride" in meta else None
+    except Exception:  # no metadata, unparseable names, or an unreadable graph: no starter
+        return ""
+    if not isinstance(names, dict) or len(graph.graph.output) != 1:
+        return ""
+    dims = [
+        d.dim_value if d.HasField("dim_value") else None
+        for d in graph.graph.output[0].type.tensor_type.shape.dim
+    ]
+    if len(dims) != 3 or dims[0] != 1 or dims[1] != 4 + len(names) or not dims[2]:
+        return ""
+    return YOLOV8_STARTER
 
 
 def choose_protocol(dims: list[int | str]) -> tuple[str, list[int]]:
@@ -538,6 +602,8 @@ def prepare(
         outcome.runtime = predict_runtime_label(requested)[0]
     except ValueError as exc:
         raise InitError(str(exc)) from exc
+    if outcome.runtime == "tensorrt-int8":
+        raise InitError(int8_how_to(model_rel))
     if outcome.runtime.split("-", 1)[0] == "rknn":
         outcome.converted_model = _check_rknn_artifact(model, model_rel, outcome.runtime)
 
@@ -564,9 +630,12 @@ def prepare(
     # A hook's files go between the protocol and the project file, which names them.
     for hook in hooks:
         project = replace(project, **hook.write(request, outcome))
-    write_project(project, overwrite=force)
+    outcome.starter = yolov8_starter(model)
+    write_project(project, overwrite=force, comment=outcome.starter)
     outcome.written.insert(0, shown(f"{PROJECT_DIR}/{PROJECT_FILE}"))
-    outcome.notes[shown(f"{PROJECT_DIR}/{PROJECT_FILE}")] = f"runtime {outcome.runtime}"
+    outcome.notes[shown(f"{PROJECT_DIR}/{PROJECT_FILE}")] = f"runtime {outcome.runtime}" + (
+        "; a starter preprocessing, commented out" if outcome.starter else ""
+    )
     return outcome, project_dir / model_rel, requested
 
 
@@ -647,6 +716,15 @@ def summary(outcome: Outcome, result, style: Style) -> str:
             f"{Path(outcome.model).name} ({beside}): the board can't convert, and the record "
             "names this exact .onnx, so the three travel together."
         )
+    if outcome.starter:
+        lines += [
+            "",
+            f"{PROJECT_DIR}/{PROJECT_FILE} ends with a starter preprocessing for a YOLOv8 "
+            "detector, commented out. INT8 and fidelity need a declared one; nothing is declared "
+            "until you check it and uncomment it:",
+            *(f"  {line}" for line in outcome.starter.splitlines()),
+            "",
+        ]
     if not outcome.hooks:
         lines.append(f"The project is measured. Measure it again with: {rerun_command(outcome)}")
     for hook in outcome.hooks:

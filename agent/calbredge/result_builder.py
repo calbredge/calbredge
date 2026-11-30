@@ -106,19 +106,39 @@ def target_section(
     }
 
 
-def protocol_section(protocol: BenchmarkProtocol, contract: GraphContract) -> dict[str, Any]:
-    return {
+def protocol_section(
+    protocol: BenchmarkProtocol,
+    contract: GraphContract,
+    *,
+    input_shape: list[int] | None = None,
+    input_shape_authority: str | None = None,
+) -> dict[str, Any]:
+    """The v2 protocol section.
+
+    ``input_shape`` is the shape the adapter checked and fed, when it checked it against
+    something other than the ONNX graph (an RKNN model's loaded input, or its build record);
+    otherwise the protocol's shape bound to the graph, which refuses a contradiction.
+    ``input_shape_authority`` names what the shape was checked against (schema 2.5).
+    """
+    section = {
         "protocol_version": protocol.protocol_version,
         "warmup_iterations": protocol.warmup_iterations,
         "measurement_iterations": protocol.measurement_iterations,
         "batch_size": protocol.batch_size,
-        "input_shape": bind_input_shape(contract.primary_input_dims, protocol.input_shape),
+        "input_shape": (
+            list(input_shape)
+            if input_shape is not None
+            else bind_input_shape(contract.primary_input_dims, protocol.input_shape)
+        ),
         "io_signature": contract.io_signature,
         "preprocessing": "none",
         "input_fixture_digest": None,
         "graph_kind": contract.graph_kind,
         "protocol_digest": protocol_digest(protocol),
     }
+    if input_shape_authority is not None:
+        section["input_shape_authority"] = input_shape_authority
+    return section
 
 
 def engine_io_mismatches(engine_io: dict[str, Any], io_signature: dict[str, Any]) -> list[str]:
@@ -202,6 +222,8 @@ def build_result_v2(
     cwd: Path,
     engine_build: dict[str, Any] | None = None,
     engine_io: dict[str, Any] | None = None,
+    input_shape: list[int] | None = None,
+    input_shape_authority: str | None = None,
     root: Path = Path("/"),
     contract_cache_dir: Path | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
@@ -251,7 +273,12 @@ def build_result_v2(
             telemetry_measurement_boundary=telemetry_measurement_boundary,
             root=root,
         ),
-        "protocol": protocol_section(protocol, contract),
+        "protocol": protocol_section(
+            protocol,
+            contract,
+            input_shape=input_shape,
+            input_shape_authority=input_shape_authority,
+        ),
         "capabilities": {
             "artifact_format": _ARTIFACT_FORMAT.get(family, "onnx"),
             "telemetry": _telemetry_captured(hm),

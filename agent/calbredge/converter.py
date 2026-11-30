@@ -338,7 +338,7 @@ def check_detection_presence(
     """
     class_tensors = find_class_scores(quant_outputs)
     if class_tensors is None:
-        print("⚠ unknown output layout — detection check SKIPPED, verify on-device")
+        print("⚠ unknown output layout: detection check SKIPPED, verify on-device")
         return True, None
 
     top = max(float(np.max(t)) for t in class_tensors)
@@ -352,7 +352,7 @@ def check_detection_presence(
             "populated."
         )
 
-    return True, (f"Detection check passed — max class score {top:.4f} >= {min_score}.")
+    return True, (f"Detection check passed: max class score {top:.4f} >= {min_score}.")
 
 
 def _calibration_image_paths(calibration_dataset: Path | str) -> list[Path]:
@@ -422,7 +422,7 @@ def _onnx_input_hw(onnx_path: Path) -> tuple[int, int]:
         raise ValueError(
             f"Cannot unambiguously resolve H/W for {onnx_path.name}: input shape {shape} "
             f"has trailing dims ({height}, {width}), and a last dimension of {width} looks "
-            "like a channel count, not a width — this is likely an NHWC (channel-last) "
+            "like a channel count, not a width; this is likely an NHWC (channel-last) "
             "input. _onnx_input_hw assumes NCHW (dims[-2], dims[-1]) = (H, W) and does not "
             "guess or transpose NHWC layouts; the caller must supply the layout explicitly."
         )
@@ -587,7 +587,7 @@ def _detect_nhwc_image_input(onnx_path: Path) -> tuple[str, int, int, int] | Non
             f"({shape[ambiguous_axis]}) look like plausible channel counts "
             "(1, 3, or 4). This module never guesses at a layout it can't "
             "read off the graph unambiguously (see _onnx_input_hw's "
-            "docstring) — supply the layout explicitly rather than "
+            "docstring); supply the layout explicitly rather than "
             "guessing."
         )
 
@@ -597,7 +597,7 @@ def _detect_nhwc_image_input(onnx_path: Path) -> tuple[str, int, int, int] | Non
             f"Cannot resolve the NHWC transpose for {onnx_path.name}: input "
             f"'{inp.name}' has shape {shape}, where the height and/or width "
             "dimension is symbolic. This module never guesses at a "
-            "dimension it can't read off the graph — supply the shape "
+            "dimension it can't read off the graph; supply the shape "
             "explicitly rather than guessing."
         )
 
@@ -662,7 +662,7 @@ def _resolve_load_onnx_inputs(
                 f"input '{inp.name}' has a symbolic dimension {dim!r} at axis "
                 f"{axis} (shape {inp.shape}) that isn't the batch dimension. Only "
                 "a symbolic batch dimension (axis 0) is resolved automatically, "
-                "to 1 — any other symbolic axis must be supplied explicitly "
+                "to 1; any other symbolic axis must be supplied explicitly "
                 "rather than guessed."
             )
 
@@ -797,7 +797,7 @@ def _format_validation_failure(result: ValidationResult, output_path: Path) -> s
             f"had real signal in the float reference):\n{bands}"
         )
     return (
-        f"General conversion validator detected corruption — refusing to emit "
+        f"General conversion validator detected corruption; refusing to emit "
         f"{output_path.name}.\n{detail}\n"
         "This is the layout-agnostic check in agent/calbredge/validate_rknn.py: "
         "it compares the float ONNX reference against the quantized RKNN "
@@ -869,9 +869,9 @@ def convert_rknn(
         calibration_dataset: Path to a text file listing calibration image
                              paths, one per line. Required for int8 builds
                              (RKNN quantization is sensitive to calibration
-                             data quality — do not use random noise, unlike
-                             the compromise Calbredge makes for TensorRT
-                             INT8). The first entry doubles as the
+                             data quality — Calbredge never calibrates on
+                             random noise, for RKNN or TensorRT). The first
+                             entry doubles as the
                              representative image for both correctness
                              checks. When omitted, both correctness checks
                              are skipped entirely.
@@ -904,10 +904,10 @@ def convert_rknn(
     if precision == "int8" and not calibration_dataset:
         raise ValueError(
             "calibration_dataset is required for --precision int8 (a text "
-            "file listing calibration image paths, one per line). Do not "
-            "use random noise for RKNN INT8 calibration — unlike TensorRT, "
-            "RKNN quantization is sensitive to calibration data quality; "
-            "use representative real images. See docs/ORANGE_PI_SETUP.md."
+            "file listing calibration image paths, one per line). INT8 is "
+            "never calibrated on random noise: RKNN quantization is "
+            "sensitive to calibration data quality, so use representative "
+            "real images. See docs/ORANGE_PI_SETUP.md."
         )
 
     try:
@@ -968,7 +968,7 @@ def convert_rknn(
                 graph_edits.append("nhwc_to_nchw_input_transpose")
                 input_name, height, width, _channels = nhwc_input
                 print(
-                    f"Detected NHWC input '{input_name}' ({height}x{width}) — "
+                    f"Detected NHWC input '{input_name}' ({height}x{width}): "
                     "editing the ONNX graph to genuine NCHW via "
                     "rknn.utils.onnx_edit …"
                 )
@@ -1003,7 +1003,7 @@ def convert_rknn(
             if ret != 0:
                 raise RuntimeError(
                     f"rknn.load_onnx failed with code {ret}. Confirm onnx==1.18.0 "
-                    "is installed exactly — newer onnx releases break load_onnx. "
+                    "is installed exactly: newer onnx releases break load_onnx. "
                     "See docs/ORANGE_PI_SETUP.md."
                 )
 
@@ -1023,7 +1023,7 @@ def convert_rknn(
                 if not passed:
                     if precision == "int8":
                         raise RuntimeError(
-                            f"INT8 quantization collapse detected — refusing to "
+                            f"INT8 quantization collapse detected; refusing to "
                             f"emit {output_path.name}.\n{reason}\n"
                             "This is the stock-Ultralytics-export failure mode "
                             "documented in TROUBLESHOOTING.md §7: the fused "
@@ -1033,11 +1033,11 @@ def convert_rknn(
                             "yolov8/model/download_model.sh) instead of the "
                             "stock Ultralytics export, or the "
                             "airockchip/ultralytics_yolov8 fork for a "
-                            "custom-trained model — or use rknn-fp16 instead."
+                            "custom-trained model, or use rknn-fp16 instead."
                         )
                     print(
                         f"Warning: {reason}\n"
-                        "Proceeding with the FP16 export anyway — FP16 should "
+                        "Proceeding with the FP16 export anyway: FP16 should "
                         "not exhibit this collapse pattern, so investigate before "
                         "trusting this artifact."
                     )
@@ -1046,14 +1046,14 @@ def convert_rknn(
                 else:
                     print(
                         "✓ Conversion-time correctness check skipped (see "
-                        "warning above) — proceeding without a detection-"
+                        "warning above); proceeding without a detection-"
                         "presence verdict."
                     )
 
                 if skip_validate_conversion:
                     print(
                         "Skipping general conversion validator "
-                        "(skip_validate_conversion=True) — no corruption verdict "
+                        "(skip_validate_conversion=True): no corruption verdict "
                         "beyond the detection-presence check above."
                     )
                 else:

@@ -9,11 +9,18 @@ Requirements (target hardware only — not needed on dev machines):
   - ``pycuda`` Python package (pip install pycuda)
 
 Both tensorrt and pycuda are imported lazily so the rest of Calbredge can
-be imported on any machine without those packages installed.
+be imported on any machine without those packages installed. What only INT8
+calibration uses (image_inputs.py, and Pillow through it) is imported where
+calibration needs it, so an FP16 or FP32 run, and any other runtime's run,
+loads none of it.
 """
 
+import sys
 import time
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -31,8 +38,12 @@ from .engine_cache import (
     verify_record,
     write_cached,
 )
+from .ina3221_sampler import Ina3221WindowSampler, WindowReading
 from .models import BenchmarkProtocol, HardwareMetrics
 from .stats import LatencyStats, compute_latency_stats
+
+if TYPE_CHECKING:  # calibration only: imported at run time where calibration needs it
+    from .image_inputs import ImageSet, Preprocessing
 
 _PRECISION_VALUES = frozenset({"fp32", "fp16", "int8"})
 
@@ -52,9 +63,143 @@ def _sha256_file(path: Path) -> str:
 # engine build key, so every previously cached engine is rebuilt.
 TRT_BUILDER_CONFIG_VERSION = 1
 
-# The INT8 calibration recipe (_NoiseCalibrator, n_calib=500, unseeded noise).
-# Its digest is part of the build key; change it with the calibrator.
-INT8_CALIBRATION = {"method": "random_normal", "n_calib": 500, "seeded": False}
+# The INT8 calibration recipe: how the user's images (image_inputs.py) become calibration
+# batches. TensorRT's MinMax calibrator is fed every image of the folder once, in the folder's
+# order, one image per batch (the protocol's batch size), each preprocessed as declared and cast
+# to the model input's dtype. MinMax sets each tensor's range to the largest magnitude it saw,
+# so rare large values keep their range: the entropy calibrator clips them, and on a YOLOv8
+# detector it compresses the few high class scores the detections depend on.
+# calibration_recipe() adds the image decoder's versions.
+# calibration_digest is over that recipe and the image-set digest; it is part of the build key,
+# so change the recipe with the calibrator.
+INT8_CALIBRATION = {
+    "name": "user_images_minmax",
+    "calibrator": "IInt8MinMaxCalibrator",
+    "batch_size": 1,
+    "order": "folder",
+    "cast": "input_dtype",
+}
+# Fewer images than this are refused; fewer than the warning count are used with a warning.
+INT8_CALIBRATION_MIN_IMAGES = 50
+INT8_CALIBRATION_WARN_IMAGES = 300
+# The model input dtypes a calibration tensor (float32) may be cast to.
+_CALIBRATION_DTYPES = (np.float32, np.float16)
+
+
+class Int8CalibrationError(RuntimeError):
+    """INT8 is refused: no usable calibration images, or a model input they can't feed."""
+
+
+def calibration_recipe() -> dict[str, Any]:
+    """INT8_CALIBRATION plus the image decoder's versions, so an upgrade is a new digest."""
+    from .image_inputs import decoder_versions
+
+    return {**INT8_CALIBRATION, "decoder": decoder_versions()}
+
+
+def calibration_digest(image_set: "ImageSet") -> str:
+    """The SHA-256 of the canonical JSON of the calibration recipe and the image-set digest."""
+    return sha256_hex(
+        canonical_json({"image_set": image_set.digest, "recipe": calibration_recipe()})
+    )
+
+
+def refuse_fp16_graph(model_path: Path) -> None:
+    """Refuse INT8 for an ONNX graph exported in FP16, before anything is calibrated or built.
+
+    TensorRT calibrates INT8 from the graph's FP32 activations. On an FP16-typed export its
+    quantization pass fails (yolov8n's, with ``DynamicRange Assertion min_ <= max_``, whether
+    calibrated on noise or on 500 real images), and the same architecture exported in FP32
+    calibrates and builds.
+    """
+    from .graph_variant import fp16_typing
+
+    try:
+        found = fp16_typing(model_path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to parse ONNX model {model_path.name}: {exc}") from exc
+    if found:
+        raise Int8CalibrationError(
+            f"TensorRT INT8 is refused for {model_path.name}: the graph is exported in FP16 "
+            f"({'; '.join(found)}). TensorRT calibrates INT8 from an FP32 graph, and its "
+            "quantization pass fails on an FP16 export. Export the model in FP32 (with "
+            "Ultralytics, without half=True) and calibrate that; FP16 runs of this file are "
+            "unaffected."
+        )
+
+
+def load_calibration_set(
+    folder: str | Path | None, preprocessing: "Mapping[str, Any] | Preprocessing | None"
+) -> "ImageSet":
+    """The calibration images, or a refusal: no folder, no preprocessing declared, too few."""
+    from .image_inputs import ImageInputError, load_image_set
+
+    if folder is None:
+        raise Int8CalibrationError(
+            "TensorRT INT8 needs a folder of your own calibration images and their declared "
+            "preprocessing; none was given. Calbredge does not calibrate on noise or on images "
+            "of its own."
+        )
+    try:
+        image_set = load_image_set(folder, preprocessing)
+    except ImageInputError as exc:
+        raise Int8CalibrationError(f"TensorRT INT8 calibration: {exc}") from exc
+    if image_set.n < INT8_CALIBRATION_MIN_IMAGES:
+        raise Int8CalibrationError(
+            f"TensorRT INT8 calibration needs at least {INT8_CALIBRATION_MIN_IMAGES} images; "
+            f"{image_set.folder} holds {image_set.n}"
+        )
+    if image_set.n < INT8_CALIBRATION_WARN_IMAGES:
+        print(
+            f"  Warning: INT8 calibration on {image_set.n} images from {image_set.folder}; "
+            f"{INT8_CALIBRATION_WARN_IMAGES} or more represent the model's inputs better",
+            file=sys.stderr,
+        )
+    return image_set
+
+
+def calibration_input(inputs: list, preprocessing: "Preprocessing") -> tuple[str, tuple, Any]:
+    """The one image input to calibrate, as (name, shape, numpy dtype), or a refusal.
+
+    ``inputs`` holds (name, resolved shape, numpy dtype) per network input. The model must have
+    exactly one input: a batch-1, 3-channel image in the declared layout with a float32 or
+    float16 dtype.
+    """
+    if len(inputs) != 1:
+        raise Int8CalibrationError(
+            f"TensorRT INT8 calibration feeds one image input; this model has {len(inputs)} "
+            f"inputs ({', '.join(name for name, _, _ in inputs)})"
+        )
+    name, shape, dtype = inputs[0]
+    shape = tuple(int(d) for d in shape)
+    channels = 1 if preprocessing.layout == "nchw" else 3
+    if len(shape) != 4 or shape[0] != 1 or shape[channels] != 3:
+        raise Int8CalibrationError(
+            f"TensorRT INT8 calibration: input {name!r} has shape {list(shape)}, not a batch-1, "
+            f"3-channel image in the declared layout ({preprocessing.layout})"
+        )
+    if np.dtype(dtype) not in [np.dtype(d) for d in _CALIBRATION_DTYPES]:
+        raise Int8CalibrationError(
+            f"TensorRT INT8 calibration: input {name!r} is {np.dtype(dtype).name}; the images "
+            "are cast only to float32 or float16"
+        )
+    return name, shape, dtype
+
+
+def calibration_batches(image_set: "ImageSet", shape: tuple, dtype) -> Iterator[np.ndarray]:
+    """Each image, in the folder's order, as a batch-1 array of ``shape`` cast to ``dtype``."""
+    if image_set.preprocessing.layout == "nchw":
+        height, width = shape[2], shape[3]
+    else:
+        height, width = shape[1], shape[2]
+    for tensor in image_set.tensors(height, width):
+        batch = np.ascontiguousarray(tensor[np.newaxis].astype(dtype))
+        if batch.shape != shape:
+            raise Int8CalibrationError(
+                f"TensorRT INT8 calibration: an image tensor has shape {list(batch.shape)}, "
+                f"the input {list(shape)}"
+            )
+        yield batch
 
 
 def _trt_dtype_to_numpy(trt_dtype, trt):
@@ -70,41 +215,42 @@ def _trt_dtype_to_numpy(trt_dtype, trt):
     return mapping.get(trt_dtype, np.float32)
 
 
-def _make_calibrator(trt, cuda, input_shapes: dict, input_dtypes: dict, n_calib: int = 500):
-    """Return an IInt8EntropyCalibrator2 that uses random-noise inputs.
+def _make_calibrator(trt, cuda, image_set: "ImageSet", input_name: str, shape: tuple, dtype):
+    """Return an IInt8MinMaxCalibrator fed the calibration images (calibration_batches).
 
-    ``input_shapes`` and ``input_dtypes`` are dicts keyed by binding name.
-    The calibrator feeds ``n_calib`` random batches and then signals completion.
+    TensorRT calls ``get_batch`` from its builder; an exception there can't reach the caller, so
+    it is kept in ``error`` and the feed ends. ``fed`` counts the images given. After the build
+    the adapter refuses the engine unless ``error`` is None and ``fed`` is every image.
     """
 
-    class _NoiseCalibrator(trt.IInt8EntropyCalibrator2):
+    class _ImageCalibrator(trt.IInt8MinMaxCalibrator):
         def __init__(self):
             super().__init__()
-            # Pre-allocate one device buffer per input; reused across batches
-            self._d_bufs = {}
-            for name, shape in input_shapes.items():
-                arr = np.zeros(shape, dtype=input_dtypes[name])
-                self._d_bufs[name] = cuda.mem_alloc(arr.nbytes)
-            # Pre-generate all calibration batches on the host
-            self._batches = [
-                {n: np.random.randn(*s).astype(input_dtypes[n]) for n, s in input_shapes.items()}
-                for _ in range(n_calib)
-            ]
-            self._idx = 0
+            self._batches = calibration_batches(image_set, shape, dtype)
+            self._d_buf = cuda.mem_alloc(int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            self.fed = 0
+            self.error: BaseException | None = None
 
         def get_batch_size(self):
             return 1
 
         def get_batch(self, names):
-            if self._idx >= len(self._batches):
+            if self.error is not None:
                 return None
-            batch = self._batches[self._idx]
-            self._idx += 1
-            ptrs = []
-            for name in names:
-                cuda.memcpy_htod(self._d_bufs[name], np.ascontiguousarray(batch[name]))
-                ptrs.append(int(self._d_bufs[name]))
-            return ptrs
+            try:
+                batch = next(self._batches, None)
+                if batch is None:
+                    return None
+                if list(names) != [input_name]:
+                    raise Int8CalibrationError(
+                        f"TensorRT asked for calibration inputs {list(names)}, not [{input_name!r}]"
+                    )
+                cuda.memcpy_htod(self._d_buf, batch)
+            except Exception as exc:  # kept, and raised after the build
+                self.error = exc
+                return None
+            self.fed += 1
+            return [int(self._d_buf)]
 
         def read_calibration_cache(self):
             return None
@@ -112,7 +258,21 @@ def _make_calibrator(trt, cuda, input_shapes: dict, input_dtypes: dict, n_calib:
         def write_calibration_cache(self, cache):
             pass
 
-    return _NoiseCalibrator()
+    return _ImageCalibrator()
+
+
+@dataclass
+class _InferSession:
+    """What infer() runs on: its own execution context, CUDA stream and buffers.
+
+    Nothing here is shared with the timed loop, whose context, stream, buffers and tensor
+    addresses infer() never touches.
+    """
+
+    context: Any
+    stream: Any
+    inputs: dict = field(default_factory=dict)  # name -> (host array, device buffer)
+    outputs: dict = field(default_factory=dict)
 
 
 class TensorRTAdapter(RuntimeAdapter):
@@ -129,20 +289,38 @@ class TensorRTAdapter(RuntimeAdapter):
     The first run at each (precision, power-mode) combination compiles the engine
     (30–90 s); subsequent runs load from cache instantly.
 
-    For INT8, calibration uses 500 random-noise inputs of the correct shape and
-    dtype — fully reproducible, no external dataset required.  See
-    ``docs/PROTOCOL.md §13`` for the rationale.
+    INT8 is calibrated on a folder of the user's own images with their declared preprocessing
+    (``INT8_CALIBRATION``); ``load_model`` refuses INT8 without them, or with fewer than
+    ``INT8_CALIBRATION_MIN_IMAGES`` images. There is no fallback to noise.
 
     Args:
         precision: One of ``"fp32"``, ``"fp16"``, or ``"int8"``.
+        calibration_images: The folder of INT8 calibration images (image_inputs.py).
+        calibration_preprocessing: Their declared preprocessing (image_inputs.Preprocessing,
+            or a mapping of its fields). Both are for INT8 only and refused otherwise.
     """
 
-    def __init__(self, precision: str = "fp32") -> None:
+    def __init__(
+        self,
+        precision: str = "fp32",
+        *,
+        calibration_images: str | Path | None = None,
+        calibration_preprocessing: "Mapping[str, Any] | Preprocessing | None" = None,
+    ) -> None:
         if precision not in _PRECISION_VALUES:
             raise ValueError(
                 f"precision must be one of {sorted(_PRECISION_VALUES)}, got {precision!r}"
             )
+        if precision != "int8" and (
+            calibration_images is not None or calibration_preprocessing is not None
+        ):
+            raise ValueError(
+                f"calibration images and preprocessing are for INT8 only, not {precision}"
+            )
         self._precision = precision
+        self._calibration_images = calibration_images
+        self._calibration_preprocessing = calibration_preprocessing
+        self._calibration_set: ImageSet | None = None
         self._engine = None
         self._context = None
         self._stream = None
@@ -152,6 +330,10 @@ class TensorRTAdapter(RuntimeAdapter):
         self._input_buffers: dict = {}
         self._output_buffers: dict = {}
         self.is_loaded: bool = False
+        # infer()'s own context, stream and buffers, made on its first call (release_infer).
+        self._infer_session: _InferSession | None = None
+        # Per input name, the dtype infer() last cast a given array from and to (None: no cast).
+        self.last_infer_casts: dict[str, dict[str, str] | None] = {}
         self._trt = None  # tensorrt module, set after import
         self._cuda = None  # pycuda.driver module, set after import
 
@@ -231,10 +413,17 @@ class TensorRTAdapter(RuntimeAdapter):
         if model_path.suffix.lower() != ".onnx":
             raise ValueError(
                 f"TensorRTAdapter requires a .onnx file but received {model_path.suffix!r}. "
-                "Provide an ONNX model — TensorRT will compile it to an engine on first run."
+                "Provide an ONNX model; TensorRT will compile it to an engine on first run."
             )
         if not model_path.exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
+        # Before anything else: an INT8 load of a graph exported in FP16, or without usable
+        # calibration images, is refused. The graph first: it is cheaper than reading the images.
+        if self._precision == "int8":
+            refuse_fp16_graph(model_path)
+            self._calibration_set = load_calibration_set(
+                self._calibration_images, self._calibration_preprocessing
+            )
 
         trt = self._import_trt()
         cuda = self._import_pycuda()
@@ -252,8 +441,8 @@ class TensorRTAdapter(RuntimeAdapter):
             except Exception as exc:
                 raise RuntimeError(f"Failed to parse ONNX model {model_path.name}: {exc}") from exc
         trt_version = str(getattr(trt, "__version__", "unknown"))
-        calibration_digest = (
-            sha256_hex(canonical_json(INT8_CALIBRATION)) if self._precision == "int8" else None
+        calibration = (
+            calibration_digest(self._calibration_set) if self._calibration_set is not None else None
         )
         key_inputs = build_key_inputs(
             artifact="tensorrt_engine",
@@ -261,7 +450,7 @@ class TensorRTAdapter(RuntimeAdapter):
             precision=self._precision,
             power_mode=power_mode,
             input_profile=resolve_input_profile(input_signature, input_shape),
-            calibration_digest=calibration_digest,
+            calibration_digest=calibration,
             compiler_version=trt_version,
             builder_config_version=TRT_BUILDER_CONFIG_VERSION,
         )
@@ -304,7 +493,7 @@ class TensorRTAdapter(RuntimeAdapter):
             "build_key": build_key,
             "built_from_model_hash": model_hash,
             "tensorrt_version": trt_version,
-            "calibration_digest": calibration_digest,
+            "calibration_digest": calibration,
         }
 
         if self._engine is None:
@@ -428,43 +617,61 @@ class TensorRTAdapter(RuntimeAdapter):
         if self._precision == "fp16":
             config.set_flag(trt.BuilderFlag.FP16)
 
-        elif self._precision == "int8":
+        calibrator = None
+        images = ""  # the calibration images, as error messages name them
+        if self._precision == "int8":
+            image_set = self._calibration_set
+            if image_set is None:
+                raise Int8CalibrationError("INT8 engine build without calibration images")
+            images = f"{image_set.n} images from {image_set.folder}"
             config.set_flag(trt.BuilderFlag.INT8)
-
-            # Gather input metadata from the parsed network for calibration
-            calib_shapes: dict = {}
-            calib_dtypes: dict = {}
-            for i in range(network.num_inputs):
-                inp = network.get_input(i)
-                shape = tuple(
-                    s if s > 0 else (protocol_shape[j] if j < len(protocol_shape) else 1)
-                    for j, s in enumerate(inp.shape)
-                )
-                calib_shapes[inp.name] = shape
-                calib_dtypes[inp.name] = _trt_dtype_to_numpy(inp.dtype, trt)
-
-            config.int8_calibrator = _make_calibrator(
-                trt, cuda, calib_shapes, calib_dtypes, n_calib=500
+            # The profile's shapes (the protocol's batch size) and the network's input dtypes.
+            name, shape, dtype = calibration_input(
+                [
+                    (
+                        network.get_input(i).name,
+                        network_profile[network.get_input(i).name]["opt"],
+                        _trt_dtype_to_numpy(network.get_input(i).dtype, trt),
+                    )
+                    for i in range(network.num_inputs)
+                ],
+                image_set.preprocessing,
             )
+            calibrator = _make_calibrator(trt, cuda, image_set, name, shape, dtype)
+            config.int8_calibrator = calibrator
 
         try:
             serialized = builder.build_serialized_network(network, config)
         except Exception as exc:
             if self._precision == "int8":
                 raise RuntimeError(
-                    "INT8 engine build failed — random noise calibration may not be "
-                    "suitable for this model architecture. Try tensorrt-fp16 instead."
+                    f"INT8 engine build failed with calibration on {images}. "
+                    "Try tensorrt-fp16 instead."
                 ) from exc
             raise
+
+        if calibrator is not None:
+            # A failure inside TensorRT's calls to the calibrator ends the feed early; such an
+            # engine was calibrated on part of the images and is refused, never cached.
+            if calibrator.error is not None:
+                raise Int8CalibrationError(
+                    f"INT8 calibration failed after {calibrator.fed} of "
+                    f"{images}: {calibrator.error}"
+                ) from calibrator.error
+            if serialized is not None and calibrator.fed != image_set.n:
+                raise Int8CalibrationError(
+                    f"TensorRT read {calibrator.fed} of {images}; "
+                    "an engine calibrated on part of them is refused"
+                )
 
         if serialized is None:
             if self._precision == "int8":
                 raise RuntimeError(
-                    "INT8 engine build failed — random noise calibration may not be "
-                    "suitable for this model architecture. Try tensorrt-fp16 instead."
+                    f"INT8 engine build failed with calibration on {images}. "
+                    "Try tensorrt-fp16 instead."
                 )
             raise RuntimeError(
-                "TensorRT builder returned None — engine serialization failed. "
+                "TensorRT builder returned None: engine serialization failed. "
                 "This usually means the model contains unsupported operators or the "
                 "requested precision is not supported on this GPU."
             )
@@ -573,18 +780,69 @@ class TensorRTAdapter(RuntimeAdapter):
         each :meth:`run_inference` submission and the ``t1`` sample, ensuring
         the timer captures actual GPU execution latency (including the
         device-to-host output copy) rather than just kernel submission latency.
+
+        Power and temperatures come from the INA3221's VDD_IN rail, sampled in a child process
+        started before warm-up; the window is marked after warm-up's sync and after the last
+        timed iteration, with nothing added inside the loop. When the window has no valid power
+        sample, power and energy are null and still recorded as the INA3221's. Only when no
+        INA3221 is readable is the post-loop tegrastats snapshot used instead
+        (:meth:`collect_hardware_metrics`); ``power_source`` and the telemetry boundary say
+        which ran, and each of these cases prints one line to stderr after the loop.
         """
-        self.warmup(inputs, protocol.warmup_iterations)
+        sampler = Ina3221WindowSampler(rail="VDD_IN").start()
+        sampler_started = sampler.available
+        try:
+            self.warmup(inputs, protocol.warmup_iterations)
+            sampler.mark_start()
 
-        samples: list[float] = []
-        for _ in range(protocol.measurement_iterations):
-            t0 = time.perf_counter()
-            self.run_inference(inputs)
-            self._stream.synchronize()
-            t1 = time.perf_counter()
-            samples.append((t1 - t0) * 1000.0)
+            samples: list[float] = []
+            for _ in range(protocol.measurement_iterations):
+                t0 = time.perf_counter()
+                self.run_inference(inputs)
+                self._stream.synchronize()
+                t1 = time.perf_counter()
+                samples.append((t1 - t0) * 1000.0)
 
-        self._last_hardware_metrics: HardwareMetrics | None = self.collect_hardware_metrics()
+            sampler.mark_end()
+        finally:
+            reading = sampler.stop()
+
+        self._last_hardware_metrics: HardwareMetrics | None
+        if sampler_started:
+            if reading is None or reading.sample_count == 0:
+                why = sampler.reason or "every reading in the window was invalid"
+                print(
+                    f"power: no valid INA3221 sample in the window ({why}); power recorded as null",
+                    file=sys.stderr,
+                )
+            window = (
+                reading
+                if reading is not None
+                else WindowReading(None, None, None, 0, None, None, None)
+            )
+            peak = window.temperature_peak_celsius
+            self._last_hardware_metrics = HardwareMetrics(
+                watts_average=window.watts_average,
+                watts_peak=window.watts_peak,
+                energy_joules_window=window.energy_joules_window,
+                temperature_start_celsius=window.temperature_start_celsius,
+                temperature_end_celsius=window.temperature_end_celsius,
+                temperature_peak_celsius=peak,
+                # The same threshold as collect_hardware_metrics.
+                thermal_throttle_detected=(peak > 85.0) if peak is not None else None,
+                power_source="ina3221_sysfs",
+                power_domain="module_rail",
+                power_mode=_get_nvpmodel_mode(),
+            )
+            self._last_telemetry_boundary = "windowed_bracket"
+        else:
+            self._last_hardware_metrics = self.collect_hardware_metrics()
+            if self._is_jetson():
+                print(
+                    f"power: INA3221 not readable ({sampler.reason}); "
+                    "using the post-loop snapshot (provisional)",
+                    file=sys.stderr,
+                )
         stats = compute_latency_stats(samples)
 
         if (
@@ -604,8 +862,88 @@ class TensorRTAdapter(RuntimeAdapter):
         self._last_run_status, self._last_run_status_reason = classify_run(
             stats.p50_ms, stats.p99_ms
         )
-        print(f"✓ Benchmark complete — TensorRT {self._precision.upper()}")
+        print(f"✓ Benchmark complete: TensorRT {self._precision.upper()}")
         return stats
+
+    # ------------------------------------------------------------------
+    # Untimed inference (output fidelity)
+    # ------------------------------------------------------------------
+
+    def infer(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Run one untimed inference on the given arrays; return the outputs as host arrays.
+
+        For output fidelity, outside :meth:`run_benchmark`, which never calls it. It runs on its
+        own execution context, CUDA stream and buffers (made on the first call, released by
+        :meth:`release_infer` or :meth:`unload`), so the timed loop's context, buffers and
+        tensor addresses stay exactly as they were: no input given here can reach what the timed
+        loop reuses. It synchronizes its stream before returning.
+
+        Each input is cast to the engine input's dtype as the INT8 calibrator does (a float32
+        tensor to a float16 input, for example); only a floating-point array is cast to a
+        floating-point input, and any other dtype mismatch is refused. The casts made are in
+        :attr:`last_infer_casts`. The returned arrays are copies.
+
+        Raises:
+            RuntimeError: If no engine is loaded, or TensorRT does not run the inference.
+            ValueError: If the input names, shapes or dtypes don't fit the engine's.
+        """
+        engine, cuda = self._engine, self._cuda
+        if not self.is_loaded or engine is None or cuda is None:
+            raise RuntimeError("infer() needs a loaded engine; call load_model first")
+        given, expected = sorted(inputs), sorted(self._input_names)
+        if given != expected:
+            raise ValueError(f"infer() takes the engine's inputs {expected}, got {given}")
+        session = self._infer_session or self._make_infer_session(engine, cuda)
+        casts: dict[str, dict[str, str] | None] = {}
+        for name in self._input_names:
+            h_buf, d_buf = session.inputs[name]
+            array = np.asarray(inputs[name])
+            if array.shape != h_buf.shape:
+                raise ValueError(
+                    f"infer() input {name!r} has shape {list(array.shape)}, the engine's is "
+                    f"{list(h_buf.shape)}"
+                )
+            if array.dtype != h_buf.dtype:
+                if not (
+                    np.issubdtype(array.dtype, np.floating)
+                    and np.issubdtype(h_buf.dtype, np.floating)
+                ):
+                    raise ValueError(
+                        f"infer() input {name!r} is {array.dtype.name}; the engine's is "
+                        f"{h_buf.dtype.name}, and only floating-point arrays are cast"
+                    )
+                casts[name] = {"from": array.dtype.name, "to": h_buf.dtype.name}
+            else:
+                casts[name] = None
+            np.copyto(h_buf, array.astype(h_buf.dtype, copy=False))
+            cuda.memcpy_htod_async(d_buf, h_buf, session.stream)
+        if session.context.execute_async_v3(session.stream.handle) is False:
+            raise RuntimeError("TensorRT did not run the inference (execute_async_v3 failed)")
+        for h_buf, d_buf in session.outputs.values():
+            cuda.memcpy_dtoh_async(h_buf, d_buf, session.stream)
+        session.stream.synchronize()
+        self.last_infer_casts = casts
+        return {name: h_buf.copy() for name, (h_buf, _) in session.outputs.items()}
+
+    def release_infer(self) -> None:
+        """Free infer()'s context, stream and buffers; the next infer() makes new ones."""
+        self._infer_session = None
+
+    def _make_infer_session(self, engine, cuda) -> _InferSession:
+        """infer()'s own context, stream and buffers, shaped and typed as the timed loop's."""
+        session = _InferSession(engine.create_execution_context(), cuda.Stream())
+        for names, timed, own in (
+            (self._input_names, self._input_buffers, session.inputs),
+            (self._output_names, self._output_buffers, session.outputs),
+        ):
+            for name in names:
+                like = timed[name][0]
+                h_buf = np.zeros(like.shape, dtype=like.dtype)
+                d_buf = cuda.mem_alloc(h_buf.nbytes)
+                own[name] = (h_buf, d_buf)
+                session.context.set_tensor_address(name, int(d_buf))
+        self._infer_session = session
+        return session
 
     def unload(self) -> None:
         """Release the engine, context, stream, and CUDA buffers.
@@ -614,6 +952,7 @@ class TensorRTAdapter(RuntimeAdapter):
         Device memory is freed when the pycuda DeviceAllocation objects are
         garbage-collected; this method drops all references immediately.
         """
+        self.release_infer()
         self._context = None
         self._engine = None
         self._stream = None

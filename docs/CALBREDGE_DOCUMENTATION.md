@@ -80,16 +80,24 @@ when their protocols' digests match (`protocol_digest`).
 
 ## Power
 
-### Jetson (tegrastats)
+### Jetson (INA3221)
 
-Jetson power is read with `tegrastats` at the module's input rail (`power_source=tegrastats`,
-`power_domain=module_rail`): the compute module, not the carrier board. It is sampled every
-100 ms for 2 s after the timed loop ends, not during it
-(`telemetry_measurement_boundary=post_loop_snapshot`), so it reflects the state just after the
-workload, and `joules_per_inference` (that reading times the p50) is an approximation. Until
-power is sampled during the loop, `calbredge run` labels the power line
-"provisional: read after the timed loop, not during it" and leaves J/inference off the console;
-the recorded values are unaffected.
+Jetson power is read at the module's input rail, `VDD_IN` (`power_domain=module_rail`): the
+compute module, not the carrier board. A TensorRT run reads the module's INA3221 power monitor
+from sysfs about every 5 ms, in a separate process, from the end of warm-up to the end of the
+last measured iteration (`power_source=ina3221_sysfs`,
+`telemetry_measurement_boundary=windowed_bracket`). It records the time-weighted average and
+the peak, the energy over the window, and the start, end and peak temperatures of the
+`gpu-thermal` zone (`cpu-thermal` if it can't be read).
+
+When no INA3221 can be read, and always for ONNX Runtime, power is read with `tegrastats` every
+100 ms for 2 s after the timed loop ends (`power_source=tegrastats`,
+`telemetry_measurement_boundary=post_loop_snapshot`). That reading reflects the state just after
+the workload, and `joules_per_inference` (that reading times the p50) is an approximation:
+`calbredge run` labels the power line "provisional: read after the timed loop, not during it"
+and leaves J/inference off the console; a TensorRT run that falls back also says why on stderr.
+`calbredge doctor` says which a run will use. On either path, a reading that was not measured is
+`null`, never 0.
 
 ### RK3588 (external meter)
 
@@ -139,7 +147,7 @@ compare: check nothing else is using the target and measure again.
 
 ## CLI reference
 
-`calbredge --help` lists six commands. Installed packages can add commands through the
+`calbredge --help` lists seven commands. Installed packages can add commands through the
 `calbredge.commands` entry-point group. A command that belongs to the separately licensed
 `calbredge-gate` package is refused with exit 2 and a message naming that package when it is
 not installed. Unless stated otherwise, a command exits 0 on success, 1 on an error and 2 on a
@@ -154,7 +162,9 @@ homogeneous CPUs; `little`, `none`, or core ids; applied before the model loads)
 `--bundle-dir` / `--no-bundle` (the v2 run bundle, default `~/.calbredge/runs/`,
 `docs/RESULT_SCHEMA.md` §6), `--upload <full /api/benchmarks URL>`, `--api-key` (or
 `CALBREDGE_API_KEY`), `--offline` (no network calls; overrides `--upload`), `--dry-run` (no
-upload), `--debug`. `--api-key`, `--upload`, `--model-label` and `--runtime` fall back to
+upload), `--debug`, and for TensorRT INT8 `--calibration-images` (50 or more images) and
+`--preprocessing` (a YAML file; none is assumed), defaulting to the project's. `--api-key`,
+`--upload`, `--model-label` and `--runtime` fall back to
 `~/.calbredge/config.yaml` when not given. The recorded runtime is the adapter's `runtime_label`
 for TensorRT and RKNN, so bare `tensorrt` records `tensorrt-fp32` and bare `rknn` records
 `rknn-fp16`; ONNX Runtime records `onnxruntime-cuda` or `onnxruntime-cpu` from the active
@@ -178,7 +188,7 @@ cannot convert); `--example` is refused on an RK3588. Installed packages can add
 options to `init` through the `calbredge.init_hooks` entry-point group.
 
 **`calbredge doctor`**: check the host is ready to measure: clocks, power mode, hardware
-family, TensorRT, pycuda, numpy, onnx and protobuf, power telemetry, the support tier of each
+family, TensorRT, pycuda, numpy, onnx and protobuf, the power sampler a run will use, the support tier of each
 installed runtime, writable `~/.calbredge` directories, the config file (values never printed)
 and package versions; on a Jetson also JetPack; on an RK3588 also `rknn-toolkit-lite2`,
 `librknnrt.so` and its version, and access to the NPU. `--model` adds the model's inputs and
@@ -194,6 +204,15 @@ Fields only a run can set are null and listed under `inspect.not_collected`.
 ONNX model to RKNN (`--framework rknn`, x86 only). `--model`, `--output`, `--framework`,
 `--input-shape` (PyTorch), `--precision` and `--calibration-dataset` (RKNN; the dataset is
 required for INT8), `--target` (default `rk3588`), `--skip-validate-conversion`, `--debug`.
+
+**`calbredge fidelity`**: measure how closely a TensorRT candidate's outputs follow the FP32
+model (ONNX Runtime on the CPU), on 200 or more of your images that the calibration never saw:
+`calbredge fidelity --model models/<your model>.onnx --runtime tensorrt-int8 --protocol
+.calbredge/protocol.yaml --preprocessing preprocessing.yaml --calibration-images images/calib
+--fidelity-images images/fidelity --task classifier`. Every option the project file sets
+defaults to its value; refusals: `docs/TROUBLESHOOTING.md`. Fidelity is what INT8 trades for
+speed: on a Jetson Orin Nano Super, INT8's p50 was 19% (MobileNetV2) and 29% (yolov8s) below
+FP16.
 
 **`calbredge config`**: write `--api-key` and `--upload-url` to `~/.calbredge/config.yaml`.
 

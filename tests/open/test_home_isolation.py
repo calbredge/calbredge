@@ -15,16 +15,16 @@ import pytest
 from calbredge import cli
 from click.testing import CliRunner
 
-from tests.open.fake_hosts import conv_model
+from tests.open.fake_hosts import conv_model, conv_protocol
 
 pytestmark = pytest.mark.unit
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-FAST_PROTOCOL = str(Path(__file__).parent / "fixtures" / "protocol_fast.yaml")
 
 
 def _run_args(model: Path) -> list[str]:
-    return ["run", "--model", str(model), "--runtime", "mock", "--protocol", FAST_PROTOCOL]
+    protocol = conv_protocol(model.parent / "p.yaml")  # conv_model's shape
+    return ["run", "--model", str(model), "--runtime", "mock", "--protocol", str(protocol)]
 
 
 def _assert_saved_only_under_test_home(run_id: str) -> None:

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "calbredge-protocol"
-version = "0.3.0"
+version = "0.3.1"
 description = "Calbredge benchmark protocol engine — models, adapters, and statistics"
 requires-python = ">=3.10"
 # LICENSE is the Apache License 2.0 text, unmodified; NOTICE is the attribution
@@ -18,7 +18,7 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml",
     "numpy",
-    "Pillow",
+    "Pillow>=9.1.0",
 ]
 
 [project.optional-dependencies]

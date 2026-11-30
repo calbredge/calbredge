@@ -24,8 +24,11 @@ sections below say which fields are keys where they define them.
   change without the other.
 - **Schema evolution.** `schema_version` is `"MAJOR.MINOR"`, always a quoted string. The same
   rule applies to every Calbredge record that carries a `schema_version`:
-  - A **minor** bump only ever adds **optional** fields. It never removes, renames or retypes a
-    field, and never makes an optional field required.
+  - A **minor** bump only ever adds **optional** fields, or adds a value to an optional
+    field's enum. It never removes, renames or retypes a field, never removes an enum value,
+    and never makes an optional field required. A reader that predates the new value refuses
+    the record as a newer minor (below), with the message to upgrade, before it reads the
+    field.
   - A **major** bump is any other change. A reader rejects a major version it does not know.
   - A reader rejects a **newer minor** of its own major, with a message to upgrade Calbredge.
     It does not read the record and ignore the fields it doesn't know: those fields were part
@@ -33,9 +36,10 @@ sections below say which fields are keys where they define them.
     means.
   - A reader accepts every older minor of its own major. Version 2.0 records must load in every
     future 2.x reader.
-  - **Current version: 2.3.** 2.1 added the optional `candidate.engine_build` (§3.3.2); 2.2 the
+  - **Current version: 2.5.** 2.1 added the optional `candidate.engine_build` (§3.3.2); 2.2 the
     optional `protocol.protocol_digest` (§3.5); 2.3 the optional
-    `candidate.engine_build.conversion_input` (§3.3.2).
+    `candidate.engine_build.conversion_input` (§3.3.2); 2.4 the `power_source` value
+    `ina3221_sysfs` (§3.4); 2.5 the optional `protocol.input_shape_authority` (§3.5).
 - A v2 result lives in a run bundle, `<bundle dir>/<result_id>/` (default
   `~/.calbredge/runs/`). `result.json` is one file in that bundle; raw per-iteration samples live
   next to it in `samples.jsonl`. See §6.
@@ -86,7 +90,7 @@ placeholder string such as `"unknown"`.
 
 | Field | Type | Unit / display | Req | Source | v1 |
 |---|---|---|---|---|---|
-| `schema_version` | string | n/a | required | code-path-set: the version of the code that wrote the record, `"2.3"` today (§1) | new |
+| `schema_version` | string | n/a | required | code-path-set: the version of the code that wrote the record, `"2.5"` today (§1) | new |
 | `result_id` | string (UUID4) | n/a | required | derived at run time | `run_id` |
 | `timestamp` | string (ISO 8601, UTC) | n/a | required | collected | `timestamp` |
 
@@ -193,8 +197,8 @@ The hardware and measurement setup the candidate ran on.
 | `hardware_family_source` | enum: `device_tree` \| `derived` | n/a | required | code-path-set, see §4 | new |
 | `power_mode` | string (canonical identifier) | n/a | required | collected. Jetson: the `nvpmodel -q` mode name, sanitized (e.g. `maxn_super`). Hosts with no power-mode mechanism: `not_applicable` | `hardware_metrics.power_mode` (v1 is `null` off Jetson) |
 | `power_domain` | enum: `module_rail` \| `board_input` | n/a | optional | code-path-set: the point in the power-delivery chain the executing sampler measured. `null` when no power was measured | `hardware_metrics.power_domain` (Jetson rows recorded `null` until the run-bundle change; `module_rail` since) |
-| `power_source` | enum: `tegrastats` \| `external_meter` | n/a | optional | code-path-set: the instrument that measured power. `null` when no power was measured | `hardware_metrics.power_source` |
-| `telemetry_measurement_boundary` | enum: `post_loop_snapshot` \| `windowed_bracket` | n/a | optional | code-path-set: `windowed_bracket` when telemetry sampling brackets the measurement loop; `post_loop_snapshot` when it is read after the loop ends. `null` when no telemetry was captured | new |
+| `power_source` | enum: `tegrastats` \| `external_meter` \| `ina3221_sysfs` | n/a | optional | code-path-set: the instrument that measured power: `tegrastats` (the Jetson's `tegrastats` tool), `ina3221_sysfs` (the Jetson's INA3221 power monitor, read from sysfs; added in 2.4) or `external_meter` (an external USB meter). `null` when no power was measured | `hardware_metrics.power_source` |
+| `telemetry_measurement_boundary` | enum: `post_loop_snapshot` \| `windowed_bracket` | n/a | optional | code-path-set: `windowed_bracket` when telemetry sampling brackets the measurement loop (the Jetson's INA3221 on the TensorRT path, the RK3588's external meter); `post_loop_snapshot` when it is read after the loop ends (the Jetson's `tegrastats` snapshot: the TensorRT path's fallback when no INA3221 can be read, and ONNX Runtime's path). `null` when no telemetry was captured | new |
 | `clock_state` | object | n/a | optional | collected: platform-tagged governor/clock state (`source`: `rk3588`, `jetson`, `linux_cpufreq`), or `{"captured": false, "reason": ...}` when it could not be read | `clock_state` (v1 records it on RK3588 only; Jetson and x86 rows are `null`) |
 | `clocks_pinned` | boolean | n/a | optional (`null` when clock state was not captured, or the platform has no pinning rule) | derived from `clock_state`, see §3.4.1 | new |
 | `cpu_affinity` | object | n/a | optional | code-path-set from the `--cpu-affinity` request | `cpu_affinity` |
@@ -255,24 +259,31 @@ How the measurement was conducted.
 | `warmup_iterations` | integer ≥ 0 | iterations | required | declared | protocol file only (not in v1 result) |
 | `measurement_iterations` | integer > 0 | iterations | required | declared | protocol file only (v1 result has `sample_count`) |
 | `batch_size` | integer ≥ 1 | n/a | required | declared | protocol file only |
-| `input_shape` | array of positive integers, model-native axis order | elements per axis | required | derived from the source `.onnx` model, for every runtime (see below) | `input_shape` (v1 may be `null`, e.g. RKNN) |
+| `input_shape` | array of positive integers, model-native axis order | elements per axis | required | the shape that ran, checked against the model's input before anything is measured (see below) | `input_shape` (v1 may be `null`, e.g. RKNN) |
 | `io_signature` | object: `{inputs: [{name, dtype, shape}], outputs: [{name, dtype, shape}]}` | n/a | required | derived from the source `.onnx` model, for every runtime | new |
 | `preprocessing` | string (canonical identifier) | n/a | required | declared; `none` when inputs are synthetic and unprocessed | new |
 | `input_fixture_digest` | string (digest) | n/a | optional | derived: SHA-256 of the input fixture's bytes. `null` when inputs are synthetic random tensors | new |
 | `graph_kind` | enum: `fixed_compute` \| `data_dependent` | n/a | required | derived from the model graph: `data_dependent` when it has an operator whose amount of work depends on input values, else `fixed_compute` | new |
 | `protocol_digest` | string (digest) | n/a | optional (added in 2.2) | code-path-set: SHA-256 over the RFC 8785 JSON of the protocol the run loaded, defaults included, so formatting and comments don't change it; absent from results written before 2.2 | new |
+| `input_shape_authority` | enum: `onnx_graph` \| `rknn_runtime` \| `rknn_build_record` | n/a | optional (added in 2.5) | code-path-set: what `input_shape` was checked against: the `.onnx` graph's static dimensions (TensorRT, ONNX Runtime), the loaded `.rknn`'s input as the runtime reports it, or, when the runtime can't report it, the `.rknn`'s build record. `null` when nothing could check it (an RKNN model without a build record whose input the runtime can't report); absent from results written before 2.5 | new |
 
-**Both are derived from the source `.onnx`**, which every runtime receives: ONNX Runtime
-executes it, TensorRT builds its engine from it, and RKNN locates its converted model from it.
-Static dimensions come from the graph. A dynamic dimension is bound from the protocol's declared
-`input_shape` in `input_shape`, and recorded by its symbolic name in `io_signature`.
+**`io_signature` is derived from the source `.onnx`**, which every runtime receives: ONNX
+Runtime executes it, TensorRT builds its engine from it, and RKNN locates its converted model
+from it. A dynamic dimension is recorded there by its symbolic name.
+
+**`input_shape` is the protocol's, once checked.** For TensorRT and ONNX Runtime it must match
+the graph's static dimensions, and each dynamic dimension is the protocol's. For RKNN it must be
+the loaded `.rknn`'s input in NHWC or NCHW order, and the build record's `converted_shape` when
+there is one. A protocol that doesn't match is refused before anything is measured, so a result
+never records a shape that didn't run.
 
 `input_shape` keeps the model's own axis order: NCHW for most vision models, NHWC for
 TF/Keras/TFLite-origin exports. Consumers must treat it as an ordered tuple and never assume
 which axis is channels.
 
-**RKNN:** `.onnx` → `.rknn` conversion may change the input layout (for example to NHWC).
-RKNN results record the source `.onnx` contract here, and the layout the conversion used in
+**RKNN:** `.onnx` → `.rknn` conversion may change the input layout, for example an NHWC export
+converted for NCHW. RKNN results record the shape fed, in the layout the conversion used, in
+`input_shape`; the source `.onnx` contract in `io_signature`; and the conversion in
 `candidate.engine_build.conversion_input` (§3.3.2).
 
 ### 3.6 `capabilities`
@@ -297,7 +308,7 @@ What the run required and exercised, as checked by capability validation before 
 | `throughput_ips` | number | work units per second / 1 dp | required | derived: `batch_size / (latency_p50_ms / 1000)` | `throughput_ips` |
 | `watts_average` | number | W / 3 dp | optional | collected | `hardware_metrics.watts_average` |
 | `watts_peak` | number | W / 3 dp | optional | collected | `hardware_metrics.watts_peak` |
-| `energy_joules_window` | number | J / 3 dp | optional | derived: time-integrated energy over a bracketed window; only from a `windowed_bracket` sampler | `hardware_metrics.energy_joules_window` |
+| `energy_joules_window` | number | J / 3 dp | optional | derived: time-integrated energy over a bracketed window; only from a `windowed_bracket` sampler. On the Jetson, `null` when the window has fewer than two valid power samples | `hardware_metrics.energy_joules_window` |
 | `joules_per_inference` | number | J per work unit / 4 dp | optional | derived: `watts_average × latency_p50_ms / 1000`. Approximate under `post_loop_snapshot`, where `watts_average` is read after the loop rather than during it | `hardware_metrics.joules_per_inference` |
 | `temperature_start_celsius` | number | °C / 1 dp | optional | collected | `hardware_metrics.temperature_start_celsius` |
 | `temperature_end_celsius` | number | °C / 1 dp | optional | collected | `hardware_metrics.temperature_end_celsius` |
@@ -312,6 +323,10 @@ What the run required and exercised, as checked by capability validation before 
 
 The v1 fields `status` and `status_reason` (the older p99/p50 classification) are not carried
 into v2; `run_status` supersedes them.
+
+**A reading that was not measured is `null`, never 0.** On the Jetson, a power sample that is
+missing, malformed or 0 mW, and a temperature that is missing or not a valid reading, is left
+out; when none is left, the field is `null`.
 
 **Samples are never inlined.** `samples.jsonl` holds one JSON object per measured iteration, and
 `samples_pointer` refers to it. Summary statistics in `result.json` are computed from exactly

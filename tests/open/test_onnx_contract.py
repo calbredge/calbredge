@@ -10,6 +10,7 @@ import pytest
 from calbredge import onnx_contract
 from calbredge.onnx_contract import (
     DERIVATION_VERSION,
+    InputShapeMismatch,
     bind_input_shape,
     derive_graph_contract,
     load_graph_contract,
@@ -114,10 +115,23 @@ def test_io_signature_excludes_initializers_and_keeps_symbolic_dims(tmp_path):
 
 def test_bind_input_shape():
     assert bind_input_shape(["N", 3, 8, 8], [2, 3, 8, 8]) == [2, 3, 8, 8]
-    # Static dims come from the graph, not the protocol.
-    assert bind_input_shape([1, 3, 640, 640], [1, 3, 224, 224]) == [1, 3, 640, 640]
-    with pytest.raises(ValueError, match="dimensions"):
+    assert bind_input_shape([1, 3, 640, 640], [1, 3, 640, 640]) == [1, 3, 640, 640]
+    with pytest.raises(InputShapeMismatch, match="dimensions") as rank:
         bind_input_shape(["N", 3, 8, 8], [1, 3, 8])
+    assert rank.value.clashes == []
+
+
+def test_bind_input_shape_refuses_a_static_contradiction():
+    """The guard: the model's static dims never silently replace the protocol's, so a result
+    can't record one shape while another was fed."""
+    with pytest.raises(InputShapeMismatch, match="at dimensions 2, 3, which the model fixes") as e:
+        bind_input_shape([1, 3, 640, 640], [1, 3, 224, 224])
+    assert (e.value.model_dims, e.value.protocol_shape) == ([1, 3, 640, 640], [1, 3, 224, 224])
+    # A layout swap is a contradiction too: the same elements in another order.
+    with pytest.raises(InputShapeMismatch, match="at dimensions 1, 3"):
+        bind_input_shape(["N", 3, 224, 224], [1, 224, 224, 3])
+    # A dimension of 0 or below is dynamic, like a name.
+    assert bind_input_shape([0, 3, 8, 8], [4, 3, 8, 8]) == [4, 3, 8, 8]
 
 
 # --- sidecar cache -------------------------------------------------------------------------------

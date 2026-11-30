@@ -29,7 +29,7 @@ from calbredge_protocol import rknn_artifact
 from calbredge_protocol.models import BenchmarkProtocol
 from calbredge_protocol.power_meter import PowerReading
 from calbredge_protocol.result_v2 import ConversionInput
-from calbredge_protocol.rknn_adapter import RKNNAdapter, _coerce_input_dtype
+from calbredge_protocol.rknn_adapter import InputShapeRefused, RKNNAdapter, _coerce_input_dtype
 
 # ---------------------------------------------------------------------------
 # 1. Constructor
@@ -959,7 +959,7 @@ class TestBuildRecordAtLoad:
         api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)], instances=instances)
         adapter = RKNNAdapter(precision=precision)
         with _patch_rknnlite(api):
-            adapter.load_model(onnx_path, input_shape=[1, 224, 224, 3])
+            adapter.load_model(onnx_path, input_shape=[1, 3, 224, 224])
         return adapter, instances
 
     def _refused(self, onnx_path: Path, precision: str = "fp16") -> str:
@@ -967,7 +967,7 @@ class TestBuildRecordAtLoad:
         api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)], instances=instances)
         adapter = RKNNAdapter(precision=precision)
         with _patch_rknnlite(api), pytest.raises(ValueError, match="Refusing to load") as error:
-            adapter.load_model(onnx_path, input_shape=[1, 224, 224, 3])
+            adapter.load_model(onnx_path, input_shape=[1, 3, 224, 224])
         assert instances == [], "the runtime must not be touched for a refused .rknn"
         return str(error.value)
 
@@ -1115,6 +1115,191 @@ class TestBuildRecordAtLoad:
         api.RKNNLite.inference = inference
         adapter = RKNNAdapter(precision="fp16")
         with _patch_rknnlite(api), patch.object(rknn_artifact, "verify_record", verify):
-            adapter.load_model(rknn_cache_files, input_shape=[1, 224, 224, 3])
+            adapter.load_model(rknn_cache_files, input_shape=[1, 3, 224, 224])
         assert events[:2] == ["verify", "load_rknn"]
         assert events.count("verify") == 1
+
+
+# ---------------------------------------------------------------------------
+# 11. load_model: the protocol's input_shape against the loaded model
+# ---------------------------------------------------------------------------
+
+
+def _with_runtime_input(api, dims=None, *, n_elems=None, raises=None):
+    """Give the fake RKNNLite an ``rknn_runtime.get_tensor_attr`` like rknn-toolkit-lite2
+    2.3.2's: the loaded model's first input in the runtime's native NHWC order.
+
+    ``dims`` None leaves the attribute out (an RKNNLite without it); ``raises`` makes the
+    call raise; ``n_elems`` overrides the element count (an unusable attribute).
+    """
+    calls: list[int] = []
+    if dims is None and raises is None:
+        return calls
+
+    def get_tensor_attr(index, is_output=False):
+        calls.append(index)
+        if raises is not None:
+            raise raises
+        count = n_elems if n_elems is not None else int(np.prod(dims))
+        return types.SimpleNamespace(
+            n_dims=len(dims), dims=list(dims) + [0] * (16 - len(dims)), n_elems=count, fmt=1
+        )
+
+    api.RKNNLite.rknn_runtime = types.SimpleNamespace(get_tensor_attr=get_tensor_attr)
+    return calls
+
+
+@pytest.mark.unit
+class TestInputShapeAgainstTheLoadedModel:
+    """The guard: RKNNLite reads any buffer's bytes in its native NHWC order and
+    silently uses the first n_elems of a larger one, so a protocol shape that isn't the
+    model's ran (yolo640's [1, 3, 640, 640] on MobileNetV2's [1, 3, 224, 224]) and the result
+    recorded the protocol's shape. The adapter refuses it before the canary and the timed
+    loop, and records what checked the shape.
+    """
+
+    def _load(self, onnx_path, shape, **runtime):
+        instances: list = []
+        api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)], instances=instances)
+        calls = _with_runtime_input(api, **runtime)
+        adapter = RKNNAdapter(precision="fp16")
+        with _patch_rknnlite(api):
+            adapter.load_model(onnx_path, input_shape=shape)
+        return adapter, instances, calls
+
+    def _refused(self, onnx_path, shape, **runtime) -> tuple[str, list]:
+        instances: list = []
+        api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)], instances=instances)
+        _with_runtime_input(api, **runtime)
+        adapter = RKNNAdapter(precision="fp16")
+        with _patch_rknnlite(api), pytest.raises(InputShapeRefused) as error:
+            adapter.load_model(onnx_path, input_shape=shape)
+        assert not adapter.is_loaded
+        assert all(not hasattr(i, "last_inference_inputs") for i in instances), (
+            "nothing may run on a refused shape, not even the canary"
+        )
+        return str(error.value), instances
+
+    def test_the_bad_run_is_refused_before_the_canary(self, rknn_cache_files):
+        message, instances = self._refused(
+            rknn_cache_files, [1, 3, 640, 640], dims=[1, 224, 224, 3]
+        )
+        assert len(instances) == 1  # loaded, so its input could be read; never inferred
+        assert "the protocol's input_shape [1, 3, 640, 640]" in message
+        assert "[1, 224, 224, 3] (NHWC) or [1, 3, 224, 224] (NCHW)" in message
+
+    @pytest.mark.parametrize("shape", [[1, 3, 224, 224], [1, 224, 224, 3]])
+    def test_either_order_of_the_runtime_input_is_accepted_without_a_record(
+        self, rknn_cache_files, shape
+    ):
+        adapter, _, calls = self._load(rknn_cache_files, shape, dims=[1, 224, 224, 3])
+        assert calls == [0]
+        assert adapter._input_shape_authority == "rknn_runtime"
+        assert adapter.resolved_input_shape == shape
+
+    def test_a_transposed_nhwc_model_runs_its_converted_nchw_shape(self, rknn_cache_files):
+        _write_record(rknn_cache_files)  # NHWC source, converted to [1, 3, 224, 224]
+        adapter, _, _ = self._load(rknn_cache_files, [1, 3, 224, 224], dims=[1, 224, 224, 3])
+        assert adapter._input_shape_authority == "rknn_runtime"
+        assert adapter.resolved_input_shape == [1, 3, 224, 224]
+
+    def test_the_layout_the_record_does_not_name_is_refused_before_loading(self, rknn_cache_files):
+        """The 2026-09-15 fault: an NHWC buffer for a model converted for NCHW. The element
+        count is the same, so only the record can tell; nothing is loaded."""
+        _write_record(rknn_cache_files)
+        message, instances = self._refused(
+            rknn_cache_files, [1, 224, 224, 3], dims=[1, 224, 224, 3]
+        )
+        assert instances == []
+        assert "converted for, [1, 3, 224, 224]" in message
+
+    def test_a_record_that_disagrees_with_the_loaded_model_is_refused(self, rknn_cache_files):
+        _write_record(rknn_cache_files)
+        message, _ = self._refused(rknn_cache_files, [1, 3, 224, 224], dims=[1, 640, 640, 3])
+        assert "the loaded model's input is [1, 640, 640, 3]" in message
+
+    @pytest.mark.parametrize(
+        "runtime",
+        [
+            {},  # an RKNNLite without rknn_runtime
+            {"raises": RuntimeError("Cython says no")},
+            {"dims": [1, 224, 224, 3], "n_elems": 7},  # dims that don't make its count
+        ],
+        ids=["absent", "raises", "inconsistent"],
+    )
+    def test_without_the_runtime_input_the_record_decides_and_says_so(
+        self, rknn_cache_files, runtime, capsys
+    ):
+        _write_record(rknn_cache_files)
+        adapter, _, _ = self._load(rknn_cache_files, [1, 3, 224, 224], **runtime)
+        assert adapter._input_shape_authority == "rknn_build_record"
+        assert "checked against model.onnx.rknn.fp16.default's build record only" in (
+            capsys.readouterr().out
+        )
+
+    def test_with_neither_the_shape_is_unchecked_and_says_so(self, rknn_cache_files, capsys):
+        adapter, _, _ = self._load(rknn_cache_files, [1, 3, 640, 640])
+        assert adapter._input_shape_authority is None
+        assert adapter.resolved_input_shape is None
+        assert "could not be checked" in capsys.readouterr().out
+
+    def test_the_check_comes_before_the_canary(self, rknn_cache_files):
+        events: list[str] = []
+        api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)])
+        _with_runtime_input(api, dims=[1, 224, 224, 3])
+        real_attr = api.RKNNLite.rknn_runtime.get_tensor_attr
+        real_inference = api.RKNNLite.inference
+
+        def get_tensor_attr(index, is_output=False):
+            events.append("input attr")
+            return real_attr(index, is_output)
+
+        def inference(self, inputs):
+            events.append("inference")
+            return real_inference(self, inputs)
+
+        api.RKNNLite.rknn_runtime.get_tensor_attr = get_tensor_attr
+        api.RKNNLite.inference = inference
+        with _patch_rknnlite(api):
+            RKNNAdapter(precision="fp16").load_model(rknn_cache_files, input_shape=[1, 3, 224, 224])
+        assert events[0] == "input attr"
+        assert "inference" in events
+
+
+@pytest.mark.unit
+class TestNativeLoadOutputGoesToStderr:
+    """rknn-toolkit-lite2 and librknnrt print their own lines straight to file descriptor 1
+    while a model loads; they go to stderr, so stdout carries only Calbredge's lines. Only the
+    load and init_runtime are redirected, never an inference."""
+
+    def test_load_output_is_on_stderr_and_inference_is_not_redirected(
+        self, rknn_cache_files, capfd
+    ):
+        import os
+
+        api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)])
+        real_load, real_init = api.RKNNLite.load_rknn, api.RKNNLite.init_runtime
+        real_inference = api.RKNNLite.inference
+
+        def load_rknn(self, path):
+            os.write(1, b"W rknn-toolkit-lite2 version: 2.3.2\n")
+            return real_load(self, path)
+
+        def init_runtime(self):
+            os.write(1, b"W Query dynamic range failed.\n")
+            return real_init(self)
+
+        def inference(self, inputs):
+            os.write(1, b"inference wrote this\n")
+            return real_inference(self, inputs)
+
+        api.RKNNLite.load_rknn, api.RKNNLite.init_runtime = load_rknn, init_runtime
+        api.RKNNLite.inference = inference
+        adapter = RKNNAdapter(precision="fp16")
+        with _patch_rknnlite(api):
+            adapter.load_model(rknn_cache_files, input_shape=[1, 3, 224, 224])
+            adapter.run_inference({"0": np.zeros((1, 3, 224, 224), dtype=np.uint8)})
+        out, err = capfd.readouterr()
+        assert "rknn-toolkit-lite2 version" in err and "rknn-toolkit-lite2 version" not in out
+        assert "Query dynamic range failed" in err and "Query dynamic range" not in out
+        assert "inference wrote this" in out

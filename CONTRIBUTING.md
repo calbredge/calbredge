@@ -79,16 +79,21 @@ runs compare, and how results are validated, so a change to them is held to a hi
 - `protocol/calbredge_protocol/adapters.py`: the base timed loop, the post-loop tegrastats snapshot (`collect_hardware_metrics`), `run_status` thresholds (`classify_run`), the power-mode label
 - `protocol/calbredge_protocol/power_meter.py`: the RK3588 external meter's window and energy
 - `protocol/calbredge_protocol/power_window.py`: the windowed tegrastats sampler
+- `protocol/calbredge_protocol/ina3221_sampler.py`: the Jetson's INA3221 sampler (rail discovery, the window, energy, temperatures)
 - `protocol/calbredge_protocol/stats.py`: what p50, p90 and p99 mean (`compute_latency_stats`)
 - `protocol/calbredge_protocol/throughput.py`: throughput from p50
 - `protocol/calbredge_protocol/loader.py`: protocol parsing
 - `protocol/calbredge_protocol/models.py`: `BenchmarkProtocol` and its defaults, `protocol_digest`, `HardwareMetrics`
 - `protocol/calbredge_protocol/protocols/*.yaml`: the bundled protocols (iterations, input shapes)
+- `protocol/calbredge_protocol/image_inputs.py`: the image loader for INT8 calibration and fidelity (folder order, the declared preprocessing, the image-set digest, the overlap check)
+- `protocol/calbredge_protocol/fidelity_reference.py`: the FP32 fidelity reference (the ONNX Runtime CPU session, its optimisation level and threads, the FP16 refusal, the reference cache key, the fidelity-set checks)
+- `protocol/calbredge_protocol/fidelity_metrics.py`: the fidelity metrics (the declared task and the results-only refusal, top-1 and top-5 and their tie rule, the YOLOv8 decode and per-class NMS, mAP@0.5 matching and AP, the class-presence floor)
 - `protocol/calbredge_protocol/engine_cache.py`: which compiled engine is reused (build key, record check)
 - `protocol/calbredge_protocol/rknn_artifact.py`: the `.rknn` build record (build key, artifact hash, record check)
 - `protocol/calbredge_protocol/derive_v2.py`: `clocks_pinned`, `cpu_affinity_tier`, the derived hardware family
 - `protocol/calbredge_protocol/iterative_policy.py`: the `iterative_action_policy` timing
 - `protocol/calbredge_protocol/result_v2.py`: v2 result validation
+- `protocol/calbredge_protocol/fidelity_evidence.py`: the fidelity evidence schema (the task, the candidate it measured, the reference's key, n, the method and the metrics) and its digest
 - `protocol/calbredge_protocol/canonical.py`: canonical JSON and digests
 - `protocol/calbredge_protocol/support_matrix.py`: which combinations are supported, results only or unsupported
 - `agent/calbredge/cli.py`: `_execute_benchmark` (affinity before load, input generation, the load, warm-up and measure order), the legacy stability label
