@@ -139,6 +139,16 @@ def conv_model(path: Path, *, fp16_weights: bool = False, dynamic_batch: bool = 
     return _save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
 
 
+def conv_protocol(path: Path) -> Path:
+    """A protocol with conv_model's input, [1, 3, 8, 8], and few iterations: a protocol whose
+    shape isn't the model's is refused before anything is measured."""
+    path.write_text(
+        'protocol_version: "1.0"\nwarmup_iterations: 2\nmeasurement_iterations: 20\n'
+        "batch_size: 1\ninput_shape: [1, 3, 8, 8]\n"
+    )
+    return path
+
+
 def nms_model(path: Path) -> Path:
     boxes = helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 10, 4])
     scores = helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 10])

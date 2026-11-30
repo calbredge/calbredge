@@ -8,17 +8,17 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize(
     ("precision", "status"),
-    [("fp16", "supported"), ("fp32", "supported"), ("int8", "results_only"), (None, "unsupported")],
+    [("fp16", "supported"), ("fp32", "supported"), ("int8", "supported"), (None, "unsupported")],
 )
 def test_tensorrt_on_jetson_by_precision(precision, status):
     row = lookup("tensorrt", None, "linux", "jetson", precision=precision)
     assert status_of(row) == status
 
 
-def test_int8_row_explains_the_noise_calibration():
+def test_int8_row_says_it_is_gated_on_output_fidelity():
     row = lookup("tensorrt", None, "linux", "jetson", precision="int8")
     assert row is not None
-    assert "random noise" in row.reason
+    assert "gated on their output fidelity against the FP32 reference" in row.reason
 
 
 def test_iterative_policy_is_unsupported_even_where_its_runtime_is_supported():

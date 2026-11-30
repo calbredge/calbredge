@@ -46,9 +46,9 @@ SUPPORT_MATRIX: tuple[MatrixRow, ...] = (
         workload_type="iterative_action_policy",
     ),
     MatrixRow(
-        "tensorrt", None, "linux", "jetson", "none", "results_only",
-        "TensorRT INT8 engines are calibrated on random noise, not representative data, so "
-        "INT8 results are recorded but not gated until real-data calibration exists",
+        "tensorrt", None, "linux", "jetson", "none", "supported",
+        "validated on Jetson Orin: engines calibrated on the user's own images (TensorRT's "
+        "MinMax calibrator) and gated on their output fidelity against the FP32 reference",
         precision="int8",
     ),
     MatrixRow(

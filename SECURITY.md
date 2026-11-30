@@ -21,8 +21,8 @@ On hardware that reports them, it also records:
 
 - Average and peak power draw in watts, and energy per inference in joules: on an NVIDIA
   Jetson, and on an RK3588 with an external meter
-- Peak temperature in °C, and whether it passed the throttling threshold: on an NVIDIA Jetson
-  only, read just after the measured iterations
+- Temperature in °C, and whether it passed the throttling threshold: on an NVIDIA Jetson only,
+  read across the measured iterations or just after them
 
 The run bundle (`~/.calbredge/runs/<id>/`) also holds the latency of every measured iteration,
 the run's log, installed package versions, the command line and a fixed allowlist of
@@ -78,11 +78,11 @@ before installing it. The default protocol is
 
 ## Verification
 
-`--dry-run` runs the full benchmark and prints the complete result that would be uploaded,
-without sending anything:
+`--dry-run` runs the full benchmark without sending anything, and `--json` prints the complete
+result that would be uploaded:
 
 ```bash
-calbredge run --model your_model.onnx --dry-run
+calbredge run --model your_model.onnx --dry-run --json
 ```
 
 For a description of the environment, suitable for auditing or a support request:

@@ -60,7 +60,7 @@ def upload_result(
                 return True
 
             logger.warning(
-                "Upload attempt %d/%d failed: HTTP %d — %s",
+                "Upload attempt %d/%d failed: HTTP %d: %s",
                 attempt,
                 _RETRY_ATTEMPTS,
                 response.status_code,

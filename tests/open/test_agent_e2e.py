@@ -44,7 +44,8 @@ class TestAgentE2E:
         """Full benchmark pipeline exits cleanly and emits all result fields."""
         runner = CliRunner()
         result = runner.invoke(
-            main, ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--dry-run"]
+            main,
+            ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--dry-run", "--json"],
         )
 
         assert result.exit_code == 0, (
@@ -66,7 +67,8 @@ class TestAgentE2E:
         """--offline flag prints the OFFLINE banner and produces valid output."""
         runner = CliRunner()
         result = runner.invoke(
-            main, ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--offline"]
+            main,
+            ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--offline", "--json"],
         )
 
         assert result.exit_code == 0, (
@@ -84,7 +86,8 @@ class TestAgentE2E:
         """Result JSON is saved to ~/.calbredge/results/ and contains all required fields."""
         runner = CliRunner()
         result = runner.invoke(
-            main, ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--dry-run"]
+            main,
+            ["run", "--model", MOBILENETV2, "--protocol", FAST_PROTOCOL, "--dry-run", "--json"],
         )
 
         assert result.exit_code == 0, (

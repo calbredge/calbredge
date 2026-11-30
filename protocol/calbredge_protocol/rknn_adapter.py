@@ -50,7 +50,12 @@ P5 class-confidence scale, found in a controlled on-device A/B). Generation 3
 the noise-only fallback to a loud warning instead of a hard failure.
 """
 
+import contextlib
+import ctypes
+import math
+import os
 import platform
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -158,6 +163,52 @@ def _get_rk3588_power_mode() -> str:
     return "default"
 
 
+@contextlib.contextmanager
+def _native_output_to_stderr():
+    """Send what rknn-toolkit-lite2 and librknnrt print while a model loads to stderr.
+
+    Both write their own log lines (the toolkit's version, "Query dynamic range failed")
+    straight to file descriptor 1, where they would mix with Calbredge's output. Only the
+    load and init_runtime are wrapped, never an inference: the timed loop is untouched.
+    """
+    sys.stdout.flush()
+    try:
+        saved = os.dup(1)
+    except OSError:  # no fd 1 to redirect
+        yield
+        return
+    try:
+        os.dup2(2, 1)
+        yield
+    finally:
+        sys.stdout.flush()
+        try:
+            ctypes.CDLL(None).fflush(None)
+        except (OSError, AttributeError):
+            pass
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+class InputShapeRefused(ValueError):
+    """The protocol's input_shape is not the loaded .rknn model's input; nothing is timed."""
+
+
+def _nchw(nhwc: list[int]) -> list[int]:
+    """A 4-D NHWC shape in NCHW order."""
+    return [nhwc[0], nhwc[3], nhwc[1], nhwc[2]]
+
+
+def _fits_runtime_input(shape: list[int], runtime_dims: list[int]) -> bool:
+    """Whether a shape is the runtime's input, in its native NHWC order or in NCHW.
+
+    RKNNLite reads every input buffer's bytes in the runtime's native order and never
+    transposes, so either order feeds the same number of elements; which one the model was
+    converted for is the build record's to say (``source_layout``, ``converted_shape``).
+    """
+    return shape == runtime_dims or (len(runtime_dims) == 4 and shape == _nchw(runtime_dims))
+
+
 class RKNNAdapter(RuntimeAdapter):
     """RuntimeAdapter for RKNN FP16 / INT8 inference on Rockchip NPU hardware.
 
@@ -213,7 +264,7 @@ class RKNNAdapter(RuntimeAdapter):
             raise ValueError(
                 f"precision must be one of {sorted(_PRECISION_VALUES)}, got {precision!r}. "
                 "Note: RKNN-Toolkit2 v2.3.2 does not expose INT4 as a documented "
-                "quantized_dtype on RK3588 — see TROUBLESHOOTING.md §7."
+                "quantized_dtype on RK3588; see TROUBLESHOOTING.md §7."
             )
         self._precision = precision
         # Canary input spec. Explicit args win over the model-registry lookup in
@@ -234,6 +285,9 @@ class RKNNAdapter(RuntimeAdapter):
             Path(canary_image_path) if canary_image_path is not None else None
         )
         self._rknn = None  # RKNNLite instance, populated in load_model
+        # What the protocol's input_shape was checked against at load ("rknn_runtime",
+        # "rknn_build_record"), or None when nothing could check it; recorded in the v2 result.
+        self._input_shape_authority: str | None = None
         self._input_names: list[str] = []
         self._output_names: list[str] = []
         self.is_loaded: bool = False
@@ -390,6 +444,9 @@ class RKNNAdapter(RuntimeAdapter):
 
         Raises:
             ValueError: If ``model_path`` does not have a ``.onnx`` extension.
+            InputShapeRefused: If ``input_shape`` is not the model's input: not its build
+                          record's converted_shape (before loading), or not the loaded
+                          model's input (before the canary and the timed loop).
             FileNotFoundError: If the resolved .rknn cache file does not exist.
             RuntimeError: If ``rknn-toolkit-lite2`` is not installed, if the
                           runtime fails to load the model, or if the
@@ -418,18 +475,29 @@ class RKNNAdapter(RuntimeAdapter):
                 f"RKNN cache file not found: {rknn_path.name}\n"
                 f"Run: calbredge convert --model {model_path.name} "
                 f"--precision {self._precision} --target rk3588\n"
-                "Conversion must be run on an x86 host — rknn-toolkit2 does not "
+                "Conversion must be run on an x86 host: rknn-toolkit2 does not "
                 "support aarch64. See docs/ORANGE_PI_SETUP.md for details."
             )
         # What the .rknn was built from, recorded in the v2 result (candidate.engine_build);
         # None when it has no build record. Checked before anything is loaded.
         self._engine_build = self._verify_build_record(model_path, rknn_path)
+        # The shape the runner feeds (the protocol's) against the record, before loading.
+        fed_shape = list(input_shape) if input_shape is not None else None
+        self._input_shape_authority = None
+        recorded_shape = self._recorded_input_shape()
+        if fed_shape is not None and recorded_shape is not None and fed_shape != recorded_shape:
+            raise InputShapeRefused(
+                f"Refusing to run {rknn_path.name}: the protocol's input_shape {fed_shape} is not "
+                f"the shape its build record says the model was converted for, {recorded_shape}. "
+                f"Use a protocol whose input_shape is {recorded_shape}."
+            )
 
         RKNNLite = self._import_rknnlite()
         self._rknnlite = RKNNLite
 
-        self._rknn = RKNNLite()
-        ret = self._rknn.load_rknn(str(rknn_path))
+        with _native_output_to_stderr():
+            self._rknn = RKNNLite()
+            ret = self._rknn.load_rknn(str(rknn_path))
         if ret != 0:
             raise RuntimeError(
                 f"RKNNLite.load_rknn failed with code {ret} for {rknn_path.name}. "
@@ -437,7 +505,8 @@ class RKNNAdapter(RuntimeAdapter):
                 "platform. Re-run calbredge convert to regenerate it."
             )
 
-        ret = self._rknn.init_runtime()
+        with _native_output_to_stderr():
+            ret = self._rknn.init_runtime()
         if ret != 0:
             raise RuntimeError(
                 f"RKNNLite.init_runtime failed with code {ret}. "
@@ -446,26 +515,15 @@ class RKNNAdapter(RuntimeAdapter):
                 "See docs/ORANGE_PI_SETUP.md for driver setup."
             )
 
-        # NOTE (2026-07 adapter review): input-metadata discovery used to call
-        # self._rknn.rknn_runtime.get_input_attrs() behind a hasattr(self._rknn,
-        # "rknn_runtime") guard. That guard was unsafe — it only confirmed the
-        # attribute existed, not that get_input_attrs is a real method returning
-        # dicts, so a mismatched real RKNNLite object would raise an uncaught
-        # AttributeError instead of falling through cleanly. get_input_attrs is
-        # also not a documented method of the Python RKNNLite API. The canary's
-        # input shape/dtype now comes from explicit constructor args, the
-        # runner's load_model(input_shape=...) kwarg, or _lookup_input_spec
-        # (see _resolve_canary_input_spec) instead.
-        #
-        # TODO(rknn-input-attrs): re-add a runtime probe here, wrapped in
-        # try/except so it can never crash load_model, only if the on-device
-        # probe turns up a documented, dict-returning input-attr query.
-        #
-        # resolved_input_shape is intentionally left None (inherited from the
-        # base class) until TODO(rknn-input-attrs) above lands — there is no
-        # safe binding-shape source here, so the runner falls back to the
-        # protocol shape.
-        #
+        # The loaded model's input (rknn-input-attrs). rknn-toolkit-lite2 2.3.2 has no public
+        # query for it; RKNNLite.rknn_runtime.get_tensor_attr (internal, Cython) is used on
+        # purpose, pinned to 2.3.2 by constraints/rk3588-jammy-py310.txt, and guarded: if it
+        # is missing, raises or returns something unusable, the build record is the authority
+        # and the console says so (_runtime_input_dims). Checked before the canary and the
+        # timed loop, which feed the protocol's shape.
+        if fed_shape is not None:
+            self._check_input_shape(rknn_path, fed_shape, recorded_shape)
+
         # RKNN inference is positional, so a single input name is sufficient.
         self._input_names = ["0"]
 
@@ -473,6 +531,84 @@ class RKNNAdapter(RuntimeAdapter):
         self._run_correctness_canary(rknn_path, model_path)
 
         self.is_loaded = True
+
+    def _recorded_input_shape(self) -> list[int] | None:
+        """The first input's converted_shape from the verified build record, or None."""
+        conversion = (self._engine_build or {}).get("conversion_input") or {}
+        inputs = conversion.get("inputs") or []
+        shape = inputs[0].get("converted_shape") if inputs else None
+        return list(shape) if shape else None
+
+    def _runtime_input_dims(self) -> list[int] | None:
+        """The loaded model's first input dims in the runtime's native order (NHWC), or None.
+
+        Reads RKNNLite's internal ``rknn_runtime.get_tensor_attr(0)`` (rknn-toolkit-lite2 2.3.2
+        has no public query). None when the call is missing or raises, or its dims are empty,
+        not positive, or don't multiply to its element count: the caller then falls back to the
+        build record and says so. It never crashes the load.
+        """
+        try:
+            attr = self._rknn.rknn_runtime.get_tensor_attr(0)  # type: ignore[union-attr]
+            dims = [int(attr.dims[i]) for i in range(int(attr.n_dims))]
+            n_elems = int(attr.n_elems)
+        except Exception:  # any failure means the attribute is not usable
+            return None
+        if not dims or any(d <= 0 for d in dims) or math.prod(dims) != n_elems:
+            return None
+        return dims
+
+    def _check_input_shape(
+        self, rknn_path: Path, fed_shape: list[int], recorded_shape: list[int] | None
+    ) -> None:
+        """Refuse a protocol shape that isn't the loaded model's input; set what checked it.
+
+        The loaded model's input is the authority for its size (``rknn_runtime``), and the
+        build record, when there is one, for its layout: the fed shape equals the record's
+        converted_shape (checked before loading), and that shape is the runtime's input in NHWC
+        or NCHW order. Without the runtime's input the record alone decides
+        (``rknn_build_record``); with neither nothing can check it, and the console says so.
+
+        Raises:
+            InputShapeRefused: If the shape is not the runtime's input, or the record and the
+                loaded model disagree.
+        """
+        runtime_dims = self._runtime_input_dims()
+        if runtime_dims is not None:
+            if recorded_shape is not None and not _fits_runtime_input(recorded_shape, runtime_dims):
+                raise InputShapeRefused(
+                    f"Refusing to run {rknn_path.name}: its build record says the model was "
+                    f"converted for {recorded_shape}, but the loaded model's input is "
+                    f"{runtime_dims} (NHWC). Convert the model again with `calbredge convert`."
+                )
+            if not _fits_runtime_input(fed_shape, runtime_dims):
+                orders = (
+                    f"{runtime_dims} (NHWC) or {_nchw(runtime_dims)} (NCHW)"
+                    if len(runtime_dims) == 4
+                    else str(runtime_dims)
+                )
+                raise InputShapeRefused(
+                    f"Refusing to run {rknn_path.name}: the protocol's input_shape {fed_shape} "
+                    f"is not the loaded model's input, {orders}. RKNN would read part of the "
+                    "buffer, or past it, and the result would record a shape that didn't run. "
+                    "Use a protocol whose input_shape is the model's."
+                )
+            self._input_shape_authority = "rknn_runtime"
+        elif recorded_shape is not None:
+            print(
+                f"Note: the loaded model's input could not be read from rknn-toolkit-lite2, so "
+                f"the protocol's input_shape {fed_shape} was checked against "
+                f"{rknn_path.name}'s build record only."
+            )
+            self._input_shape_authority = "rknn_build_record"
+        else:
+            print(
+                f"Warning: the protocol's input_shape {fed_shape} could not be checked: the "
+                f"loaded model's input could not be read and {rknn_path.name} has no build "
+                "record. Convert the model again with `calbredge convert` to check it."
+            )
+            return
+        # The shape fed is the model's input in the record's terms (or the runtime's): record it.
+        self.resolved_input_shape = list(fed_shape)
 
     def _resolve_input_dtype(self) -> np.dtype:
         """Single source of truth for the dtype RKNN inference expects.
@@ -631,7 +767,7 @@ class RKNNAdapter(RuntimeAdapter):
             print(
                 f"⚠ RKNN correctness canary SKIPPED for {rknn_path.name}: no "
                 "input shape available. FP16 cannot exhibit the INT8 zeroing "
-                "bug, so this is allowed — but pass expected_input_shape=(...) "
+                "bug, so this is allowed, but pass expected_input_shape=(...) "
                 "to enable the canary. Output names will populate on first "
                 "inference."
             )
@@ -690,7 +826,7 @@ class RKNNAdapter(RuntimeAdapter):
                 f"Correctness canary FAILED for {rknn_path.name} (verified "
                 f"against a real image: {image_source}):\n{detail}\n"
                 "This is the silent-quantization-failure signature described "
-                "in TROUBLESHOOTING.md §7 — the model was likely converted "
+                "in TROUBLESHOOTING.md §7: the model was likely converted "
                 "from a stock ONNX export whose fused sigmoid/DFL/concat "
                 "output collapses under INT8 quantization. Re-export using "
                 "Rockchip's modified graph (see rknn_model_zoo) or use fp16 "
@@ -700,8 +836,8 @@ class RKNNAdapter(RuntimeAdapter):
 
         print(
             f"⚠ RKNN correctness canary: {rknn_path.name} has low/zero nonzero "
-            f"content on some outputs, but verification used {image_source} — "
-            "NOT a real representative image — so this is a WARNING, not a "
+            f"content on some outputs, but verification used {image_source}, "
+            "NOT a real representative image, so this is a WARNING, not a "
             "hard failure:\n"
             f"{detail}\n"
             "Synthetic noise cannot reliably exercise sparse/large-object "
@@ -743,7 +879,7 @@ class RKNNAdapter(RuntimeAdapter):
         if len(shape) != 4 or shape[-1] != 3:
             print(
                 f"⚠ RKNN canary: found candidate image {image_path} but the "
-                f"resolved input shape {shape} is not (N, H, W, 3) — real-image "
+                f"resolved input shape {shape} is not (N, H, W, 3): real-image "
                 "verification only supports 3-channel NHWC shapes. Falling "
                 "back to noise."
             )
@@ -1024,7 +1160,7 @@ class RKNNAdapter(RuntimeAdapter):
         self._last_run_status, self._last_run_status_reason = classify_run(
             stats.p50_ms, stats.p99_ms
         )
-        print(f"✓ Benchmark complete — RKNN {self._precision.upper()}")
+        print(f"✓ Benchmark complete: RKNN {self._precision.upper()}")
         return stats
 
     # ------------------------------------------------------------------
@@ -1122,7 +1258,7 @@ def _load_calibration_image_hwc(image_path: Path, height: int, width: int) -> np
     except ImportError:
         print(
             f"⚠ RKNN canary: found candidate image {image_path} but Pillow is "
-            "not installed (pip install Pillow) — falling back to noise."
+            "not installed (pip install Pillow); falling back to noise."
         )
         return None
 

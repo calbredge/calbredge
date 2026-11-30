@@ -3,7 +3,12 @@ recorded in ``candidate.engine_build`` by the RKNN adapter.
 """
 
 import pytest
-from calbredge_protocol.result_v2 import SCHEMA_VERSION, ConversionInput, EngineBuild
+from calbredge_protocol.result_v2 import (
+    SCHEMA_MAJOR,
+    SCHEMA_MINOR,
+    ConversionInput,
+    EngineBuild,
+)
 from calbredge_protocol.support_matrix import lookup, status_of
 from pydantic import ValidationError
 
@@ -24,8 +29,8 @@ ENGINE_BUILD = {
 }
 
 
-def test_the_schema_is_2_3():
-    assert SCHEMA_VERSION == "2.3"
+def test_the_schema_has_conversion_input_since_2_3():
+    assert (SCHEMA_MAJOR, SCHEMA_MINOR) >= (2, 3)
 
 
 def test_an_engine_build_without_conversion_input_is_valid_as_tensorrt_writes_it():

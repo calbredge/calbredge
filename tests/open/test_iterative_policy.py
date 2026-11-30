@@ -20,6 +20,7 @@ later import re-binds to whatever torch is really there.
 """
 
 import importlib
+import subprocess
 import sys
 import types
 
@@ -168,3 +169,52 @@ def test_iterative_policy_runner_rejects_wrong_pred_horizon(iterative_policy, mo
 
     with pytest.raises(AssertionError, match="pred horizon"):
         runner.run()
+
+
+@pytest.mark.unit
+def test_power_window_brackets_only_the_measured_loop(iterative_policy, monkeypatch):
+    """tegrastats starts after the cold run and warm-up, and stops before Pass B."""
+    from calbredge_protocol import power_window
+
+    log = []
+    out = "RAM 1930/7620MB VDD_IN 3000mW/3000mW\nRAM 1940/7620MB VDD_IN 5000mW/4000mW\n"
+
+    class _FakeProc:
+        def terminate(self):
+            log.append("stop")
+
+        def communicate(self, timeout=None):
+            return out, None
+
+    def fake_popen(_args, **_kwargs):
+        log.append("start")
+        return _FakeProc()
+
+    monkeypatch.setattr(
+        power_window,
+        "subprocess",
+        types.SimpleNamespace(Popen=fake_popen, PIPE=subprocess.PIPE),
+    )
+    handle = _FakeHandle()
+    predict_action = handle.predict_action
+
+    def logged_predict_action(obs):
+        log.append("decide")
+        return predict_action(obs)
+
+    monkeypatch.setattr(handle, "predict_action", logged_predict_action)
+    warmup, iters = 2, 5
+    result = iterative_policy.IterativePolicyRunner(handle, warmup=warmup, iters=iters).run()
+
+    pass_b = max(10, iters // 5)
+    assert log == (
+        ["decide"] * (1 + warmup)  # the cold run and the warm-up
+        + ["start"]
+        + ["decide"] * iters  # Pass A, the measured loop
+        + ["stop"]
+        + ["decide"] * pass_b  # Pass B, the decomposition
+    )
+    assert result["power_samples"] == 2
+    assert result["watts_avg"] == 4.0
+    assert result["watts_peak"] == 5.0
+    assert result["sys_RAM_peak_MB"] == 1940

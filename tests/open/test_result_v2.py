@@ -7,6 +7,7 @@ import typing
 from pathlib import Path
 
 import pytest
+from calbredge_protocol import result_v2
 from calbredge_protocol.models import BenchmarkResult
 from calbredge_protocol.result_v2 import (
     Candidate,
@@ -193,7 +194,7 @@ def test_precision_is_free_when_runtime_has_no_suffix():
     [
         ("3.0", "not supported"),
         ("1.0", "not supported"),
-        ("2.4", "Upgrade Calbredge"),
+        ("2.6", "Upgrade Calbredge"),
         ("2", "MAJOR.MINOR"),
         ("02.0", "MAJOR.MINOR"),
         (2.0, "MAJOR.MINOR"),
@@ -209,11 +210,82 @@ def test_unreadable_schema_versions_are_rejected(version, message):
 
 def test_newer_minor_fails_on_version_not_on_its_new_fields():
     data = _golden()
-    data["schema_version"] = "2.4"
-    data["metrics"]["some_field_added_in_2_4"] = 1.0
+    data["schema_version"] = "2.6"
+    data["metrics"]["some_field_added_in_2_6"] = 1.0
     with pytest.raises(ValidationError, match="Upgrade Calbredge") as excinfo:
         ResultV2.model_validate(data)
-    assert "some_field_added_in_2_4" not in str(excinfo.value)
+    assert "some_field_added_in_2_6" not in str(excinfo.value)
+
+
+def _ina3221_record() -> dict:
+    data = _golden()
+    data["schema_version"] = "2.4"
+    data["target"].update(
+        power_source="ina3221_sysfs",
+        power_domain="module_rail",
+        telemetry_measurement_boundary="windowed_bracket",
+    )
+    return data
+
+
+def test_a_2_4_record_with_the_ina3221_power_source_loads():
+    result = ResultV2.model_validate(_ina3221_record())
+    assert result.schema_version == "2.4"
+    assert result.target.power_source == "ina3221_sysfs"
+    hardware_metrics = result.to_v1().hardware_metrics
+    assert hardware_metrics is not None
+    assert hardware_metrics.power_source == "ina3221_sysfs"
+
+
+def test_a_2_3_reader_refuses_a_2_4_record_on_its_version(monkeypatch):
+    # A 2.3 reader: the version it reads up to is all that differs.
+    monkeypatch.setattr(result_v2, "SCHEMA_MINOR", 3)
+    monkeypatch.setattr(result_v2, "SCHEMA_VERSION", "2.3")
+    with pytest.raises(ValidationError, match="Upgrade Calbredge") as excinfo:
+        ResultV2.model_validate(_ina3221_record())
+    message = str(excinfo.value)
+    assert "schema_version 2.4 was written by a newer Calbredge" in message
+    assert "this one reads up to 2.3" in message
+    assert "ina3221_sysfs" not in message  # refused on the version, not on the new value
+
+
+def _authority_record(authority: str | None) -> dict:
+    data = _golden()
+    data["schema_version"] = "2.5"
+    data["protocol"]["input_shape_authority"] = authority
+    return data
+
+
+@pytest.mark.parametrize("authority", ["onnx_graph", "rknn_runtime", "rknn_build_record", None])
+def test_a_2_5_record_names_what_checked_its_input_shape(authority):
+    result = ResultV2.model_validate(_authority_record(authority))
+    assert result.protocol.input_shape_authority == authority
+
+
+def test_a_record_without_the_authority_still_loads():
+    assert ResultV2.model_validate(_golden()).protocol.input_shape_authority is None
+
+
+def test_an_unknown_input_shape_authority_is_refused():
+    with pytest.raises(ValidationError, match="input_shape_authority"):
+        ResultV2.model_validate(_authority_record("guessed"))
+
+
+def test_a_2_4_reader_refuses_a_2_5_record_on_its_version(monkeypatch):
+    monkeypatch.setattr(result_v2, "SCHEMA_MINOR", 4)
+    monkeypatch.setattr(result_v2, "SCHEMA_VERSION", "2.4")
+    with pytest.raises(ValidationError, match="Upgrade Calbredge") as excinfo:
+        ResultV2.model_validate(_authority_record("rknn_runtime"))
+    message = str(excinfo.value)
+    assert "schema_version 2.5 was written by a newer Calbredge" in message
+    assert "input_shape_authority" not in message
+
+
+def test_an_unknown_power_source_is_still_refused():
+    data = _ina3221_record()
+    data["target"]["power_source"] = "nvml"
+    with pytest.raises(ValidationError, match="power_source"):
+        ResultV2.model_validate(data)
 
 
 # --- v1 mapping (RESULT_SCHEMA.md §5) ---------------------------------------------

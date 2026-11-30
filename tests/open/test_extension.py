@@ -38,6 +38,7 @@ def test_the_extension_re_exports_open_code_unchanged():
         "build_run_v2": ("calbredge.cli", "_build_run_v2"),
         "write_run_bundle": ("calbredge.cli", "_write_run_bundle"),
         "load_protocol_or_default": ("calbredge.cli", "_load_protocol_or_default"),
+        "run_calibration": ("calbredge.cli", "_run_calibration"),
         "SpacedCommand": ("calbredge.cli", "_SpacedCommand"),
         "BUNDLE_DIR_HELP": ("calbredge.cli", "_BUNDLE_DIR_HELP"),
         "DEFAULT_PROTOCOL_NAME": ("calbredge.cli", "_DEFAULT_PROTOCOL_NAME"),

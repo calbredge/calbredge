@@ -50,17 +50,23 @@ canonical JSON of the validated protocol, defaults included. Comments, formattin
 a default is written out do not change it; any value does, including the two fields a run does
 not act on.
 
-**How `input_shape` is used.** TensorRT builds its engine for one shape: the model's static
-dimensions, with each dynamic dimension taken from the protocol. ONNX Runtime feeds the same
-shape: the model's static dimensions, with each dynamic dimension taken from the protocol, and
-it refuses a protocol shape of another rank or one that differs from a static dimension. RKNN
-feeds a tensor of the protocol's shape. The result's `protocol.input_shape` is derived from the `.onnx` for every runtime, with
-a dynamic dimension bound from the protocol.
+**How `input_shape` is used.** It must be the model's input: every runtime refuses, before
+anything is measured, a protocol shape of another rank or one that differs from a static
+dimension, and the message names both shapes and the protocol file. For TensorRT and ONNX
+Runtime the model's input is the `.onnx` graph's, and each dynamic dimension is taken from the
+protocol; TensorRT builds its engine for that one shape. For RKNN it is the loaded `.rknn`'s
+input, read from the runtime in its native NHWC order, so the protocol may give it in NHWC or
+NCHW order; when the `.rknn` has a build record, the protocol must be the shape it was converted
+for (`converted_shape`), which also fixes the layout. The result records the shape that ran in
+`protocol.input_shape`, and what it was checked against in `protocol.input_shape_authority`
+(`docs/RESULT_SCHEMA.md` §3.5).
 
 ## The order of a run
 
 1. **CPU affinity** is applied to the process (see "CPU affinity").
 2. **The protocol** is loaded and validated.
+   Its `input_shape` is checked against the model's input; RKNN checks it against the build
+   record before loading, and against the loaded model's input before its load-time check.
 3. **Identity** is collected: system metadata, the model file's SHA-256 and the `hardware_id`.
 4. **The model is loaded.** TensorRT first refuses FP16 or INT8 on a GPU it reports has no
    fast support for that precision, then loads the cached engine whose build key matches, or
@@ -231,20 +237,24 @@ point and when.
 
 | | Jetson | RK3588 | x86 |
 |---|---|---|---|
-| Instrument (`power_source`) | `tegrastats` | `external_meter`: a KM003C USB meter | none |
+| Instrument (`power_source`) | `ina3221_sysfs`: the module's INA3221 power monitor, read from sysfs. `tegrastats` when no INA3221 can be read, and for ONNX Runtime | `external_meter`: a KM003C USB meter | none |
 | Point measured (`power_domain`) | `module_rail`: the module's `VDD_IN` input, not the carrier board | `board_input`: the board's 5 V USB-C input, the whole board | n/a |
-| When (`telemetry_measurement_boundary`) | `post_loop_snapshot`: 2 s after the measured loop ends | `windowed_bracket`: from the end of warm-up to the end of the last measured iteration | n/a |
-| Sampling | Every 100 ms | Polled every 50 ms; the meter updates at about 10 Hz | n/a |
-| `watts_average`, `watts_peak` | Mean and maximum of the samples | Time-weighted mean and maximum | `null` |
-| `energy_joules_window` | `null` | Power integrated over the window | `null` |
-| Temperature | Peak GPU temperature in the same 2 s (CPU if the GPU's is not reported); throttling is flagged above 85 °C | not recorded | `null` |
+| When (`telemetry_measurement_boundary`) | `windowed_bracket`: from the end of warm-up to the end of the last measured iteration. With `tegrastats`, `post_loop_snapshot`: 2 s after the measured loop ends | `windowed_bracket`: from the end of warm-up to the end of the last measured iteration | n/a |
+| Sampling | About every 5 ms, in a separate process. With `tegrastats`, every 100 ms | Polled every 50 ms; the meter updates at about 10 Hz | n/a |
+| `watts_average`, `watts_peak` | Time-weighted mean and maximum. With `tegrastats`, mean and maximum of the samples | Time-weighted mean and maximum | `null` |
+| `energy_joules_window` | Power integrated over the window; `null` with fewer than two valid samples. With `tegrastats`, `null` | Power integrated over the window | `null` |
+| Temperature | Start, end and peak from the `gpu-thermal` zone (`cpu-thermal` if it can't be read) across the window. With `tegrastats`, the peak GPU temperature in the same 2 s (CPU if the GPU's is not reported). Throttling is flagged above 85 °C | not recorded | `null` |
 
 `joules_per_inference` is `watts_average` multiplied by the p50 latency, on both targets.
 
-**Jetson.** The reading is taken after the timed loop, so it describes the module just after
-the work, not during it, and `joules_per_inference` is an approximation. `calbredge run`
-labels the power line as provisional and leaves energy per inference off the console; the
-recorded values are as read. Latency is unaffected.
+**Jetson.** A TensorRT run samples the INA3221's `VDD_IN` channel across the timed loop, so
+power, energy and temperatures describe the work itself. The sampler is a separate process,
+started before warm-up, and nothing is added to the timed loop. When no INA3221 can be read,
+and always for ONNX Runtime, the run reads `tegrastats` after the loop instead: that reading
+describes the module just after the work, `joules_per_inference` is an approximation, and
+`calbredge run` labels the power line as provisional and leaves energy per inference off the
+console. `calbredge doctor` says which a run will use. A reading that was not measured is
+`null`, never 0. Latency is unaffected.
 
 **RK3588.** The meter is optional: it needs the `power-meter` extra of `calbredge-protocol`
 and a meter on the board's power input. Without either, the run completes and records no
@@ -287,10 +297,16 @@ you will compare in. A p50 difference inside that movement is not a change.
   `null` and compare only with care (see "The performance state").
 - **Jetson memory clock.** A run with the CPU and GPU pinned and the memory clock free counts
   as pinned.
-- **Jetson power is read after the loop** (see "Power").
-- **TensorRT INT8 is calibrated on random noise:** 500 unseeded random batches of the model's
-  input shape, whose recipe is part of the engine's build key. The engine therefore does not
-  stand for a model calibrated on real data, and INT8 is results only.
+- **ONNX Runtime and the tegrastats fallback read Jetson power after the loop** (see "Power").
+- **TensorRT INT8 is calibrated on your images.** The engine is calibrated
+  by TensorRT's MinMax calibrator (`IInt8MinMaxCalibrator`), which keeps each tensor's full
+  observed range, on a folder of your own images with their declared preprocessing (`calbredge
+  run --calibration-images` and `--preprocessing`, or the project file's `calibration_images`
+  and `preprocessing`); INT8 is refused without them, below 50 images, or for a graph exported
+  in FP16. The recipe and the image set are the `calibration_digest`, part of the engine's build
+  key. Output fidelity against the FP32 reference is measured by `calbredge fidelity`. The
+  timed loop's inputs are random buffers at every
+  precision; the images are used only for calibration and fidelity, outside it.
 - **ONNX Runtime and a model's other inputs.** The protocol's `input_shape` describes the
   first input. A second or later input is fed 1 for a dynamic dimension.
 - **Protocol fields that are not acted on.** `power_mode` and `runtime_config` change nothing

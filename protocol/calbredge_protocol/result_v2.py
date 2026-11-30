@@ -29,14 +29,17 @@ from calbredge_protocol.canonical import (
 from calbredge_protocol.models import BenchmarkResult, HardwareMetrics
 
 # Schema versioning (docs/RESULT_SCHEMA.md §1): "MAJOR.MINOR". A minor bump
-# only ever adds optional fields. This reader understands exactly these.
+# only ever adds optional fields, or a value to an optional field's enum. This
+# reader understands exactly these.
 SCHEMA_MAJOR = 2
 # 2.1: added optional candidate.engine_build.
 # 2.2: added optional protocol.protocol_digest, and compatibility_contract.protocol_digest in
 #      baseline declarations.
 # 2.3: added optional candidate.engine_build.conversion_input, and
 #      compatibility_contract.conversion_input in baseline declarations.
-SCHEMA_MINOR = 3
+# 2.4: added "ina3221_sysfs" to target.power_source.
+# 2.5: added optional protocol.input_shape_authority.
+SCHEMA_MINOR = 5
 SCHEMA_VERSION = f"{SCHEMA_MAJOR}.{SCHEMA_MINOR}"
 _SCHEMA_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
@@ -156,7 +159,7 @@ WorkUnit = Literal["inference", "decision"]
 RuntimeFamily = Literal["onnxruntime", "tensorrt", "rknn", "tflite"]
 Precision = Literal["fp32", "fp16", "int8"]
 PowerDomain = Literal["module_rail", "board_input"]
-PowerSource = Literal["tegrastats", "external_meter"]
+PowerSource = Literal["tegrastats", "external_meter", "ina3221_sysfs"]
 TelemetryBoundary = Literal["post_loop_snapshot", "windowed_bracket"]
 CpuAffinityTier = Literal["big", "little", "custom", "none", "homogeneous"]
 GraphKind = Literal["fixed_compute", "data_dependent"]
@@ -336,6 +339,9 @@ class IOSignature(BaseModel):
     outputs: list[TensorSpec]
 
 
+InputShapeAuthority = Literal["onnx_graph", "rknn_runtime", "rknn_build_record"]
+
+
 class ProtocolInfo(BaseModel):
     model_config = STRICT_CONFIG
 
@@ -351,6 +357,10 @@ class ProtocolInfo(BaseModel):
     # 2.2: the protocol the run used, by digest (calbredge_protocol.models.protocol_digest);
     # absent in results written before it.
     protocol_digest: Digest | None = None
+    # 2.5: what input_shape was checked against before the model loaded: the ONNX graph's
+    # static dimensions, the loaded RKNN model's input (the runtime), or the .rknn's build
+    # record; None when nothing could check it, and absent in results written before it.
+    input_shape_authority: InputShapeAuthority | None = None
 
     @model_validator(mode="after")
     def _ranges(self) -> "ProtocolInfo":

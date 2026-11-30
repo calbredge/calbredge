@@ -63,7 +63,7 @@ class TFLiteAdapter(RuntimeAdapter):
             raise RuntimeError(
                 "tflite_runtime is not installed. "
                 "Install it with: pip install tflite-runtime  "
-                "(pre-built wheels available for ARM and x86_64 — "
+                "(pre-built wheels available for ARM and x86_64; "
                 "see https://www.tensorflow.org/lite/guide/python). "
                 "TFLite / LiteRT targets ARM edge devices including Raspberry Pi."
             ) from exc

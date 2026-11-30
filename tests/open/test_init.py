@@ -504,6 +504,18 @@ def test_a_runtime_no_adapter_knows_is_refused_before_anything_is_written(repo, 
     assert runs == []
 
 
+def test_tensorrt_int8_is_refused_with_how_to_set_it_up(repo, pinned, runs):
+    """INT8 calibrates on the user's images, which init's run has none of."""
+    _model(repo / "m.onnx", [1, 3, 224, 224])
+    result = _init("--model", "m.onnx", "--runtime", "tensorrt-int8")
+    assert result.exit_code == 1
+    assert init.int8_how_to("m.onnx") in " ".join(result.output.split())
+    assert "--calibration-images <folder> --preprocessing <file>" in init.int8_how_to("m.onnx")
+    assert "calbredge baseline approve" in init.int8_how_to("m.onnx")
+    assert not (repo / ".calbredge").exists()
+    assert runs == []
+
+
 def test_the_summary_says_when_the_run_recorded_another_runtime(repo, pinned, runs, monkeypatch):
     """The fake run reports tensorrt-fp16 whatever it is asked for."""
     monkeypatch.setattr(init, "load_hooks", list)
@@ -522,3 +534,98 @@ def test_the_clock_check_is_doctors():
     check = init.clock_check()
     assert check.name == "clocks pinned"
     assert check.status in ("ok", "warn", "fail")
+
+
+# --- the YOLOv8 starter preprocessing -------------------------------------------------------
+
+
+def _yolov8(path: Path, classes: int = 2, *, names: bool = True, outputs=None) -> Path:
+    """A 640x640 model with Ultralytics' names/stride metadata and a (1, 4 + classes, N) head.
+
+    Only the metadata and the declared output shape matter to the starter; the graph is never run.
+    """
+    x = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 640, 640])
+    out = helper.make_tensor_value_info(
+        "output0", TensorProto.FLOAT, outputs or [1, 4 + classes, 8400]
+    )
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["images"], ["output0"])], "y", [x], [out]
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    meta = {"stride": "32"}
+    if names:
+        meta["names"] = str({i: f"class{i}" for i in range(classes)})
+    helper.set_model_props(model, meta)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save(model, str(path))
+    return path
+
+
+def test_a_yolov8_export_gets_the_starter(tmp_path):
+    assert init.yolov8_starter(_yolov8(tmp_path / "y.onnx")) == init.YOLOV8_STARTER
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"names": False},  # no Ultralytics metadata
+        {"outputs": [1, 7, 8400]},  # not 4 + the number of names
+        {"outputs": [1, 6]},  # not a YOLOv8 head
+    ],
+)
+def test_anything_else_gets_no_starter(tmp_path, kwargs):
+    assert init.yolov8_starter(_yolov8(tmp_path / "y.onnx", **kwargs)) == ""
+
+
+def test_a_classifier_gets_no_starter(tmp_path):
+    assert init.yolov8_starter(_model(tmp_path / "m.onnx", [1, 3, 224, 224])) == ""
+
+
+def test_the_starter_is_written_commented_out_and_declares_nothing(repo, pinned, runs):
+    _yolov8(repo / "y.onnx")
+    result = _init("--model", "y.onnx", "--runtime", "tensorrt-fp16")
+    assert result.exit_code == 0, result.output
+    file = repo / ".calbredge" / "project.yaml"
+    text = file.read_text()
+    assert text.endswith(init.YOLOV8_STARTER)
+    assert all(line.startswith("#") for line in init.YOLOV8_STARTER.splitlines())
+    project = read_project(file)
+    assert project.preprocessing is None  # nothing declared
+    assert project.fidelity is None
+    assert project.schema_version == "1"
+    assert "starter preprocessing for a YOLOv8 detector, commented out" in result.output
+    assert "#   resize: letterbox" in result.output
+
+
+def test_the_starter_uncommented_declares_the_preprocessing(repo, pinned, runs):
+    _yolov8(repo / "y.onnx")
+    assert _init("--model", "y.onnx", "--runtime", "tensorrt-fp16").exit_code == 0
+    file = repo / ".calbredge" / "project.yaml"
+    head = file.read_text().removesuffix(init.YOLOV8_STARTER)
+    lines = init.YOLOV8_STARTER.splitlines()
+    declared = lines[lines.index("# preprocessing:") :]  # the YAML part, below the prose
+    body = "\n".join(line.removeprefix("# ") for line in declared)
+    file.write_text(head.replace("schema_version: '1'", "schema_version: '2'") + body + "\n")
+    project = read_project(file)
+    assert project.preprocessing == {
+        "channel_order": "rgb",
+        "layout": "nchw",
+        "resize": "letterbox",
+        "pad_value": 114,
+        "mean": [0, 0, 0],
+        "std": [255, 255, 255],
+    }
+    assert project.fidelity == {
+        "task": "yolov8_detector",
+        "score_threshold": 0.25,
+        "nms_iou": 0.45,
+        "presence_min_images": 5,
+    }
+
+
+def test_a_classifier_project_has_no_starter(repo, pinned, runs):
+    _model(repo / "m.onnx", [1, 3, 224, 224])
+    result = _init("--model", "m.onnx", "--runtime", "tensorrt-fp16")
+    assert result.exit_code == 0, result.output
+    assert "#" not in (repo / ".calbredge" / "project.yaml").read_text()
+    assert "starter preprocessing" not in result.output

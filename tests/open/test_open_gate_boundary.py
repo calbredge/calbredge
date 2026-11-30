@@ -38,6 +38,7 @@ OPEN = frozenset(
         "calbredge.example_model",
         "calbredge.extension",  # the only way gate code reaches the open agent
         "calbredge.doctor",
+        "calbredge.fidelity",
         "calbredge.fingerprint",
         "calbredge.hasher",
         "calbredge.host_v2",
@@ -57,7 +58,12 @@ OPEN = frozenset(
         "calbredge_protocol.canonical",  # results are digested with it; so will signed decisions be
         "calbredge_protocol.derive_v2",
         "calbredge_protocol.engine_cache",
+        "calbredge_protocol.fidelity_evidence",  # a schema: the agent writes it, the gate reads it
+        "calbredge_protocol.fidelity_metrics",
+        "calbredge_protocol.fidelity_reference",
         "calbredge_protocol.graph_variant",
+        "calbredge_protocol.image_inputs",
+        "calbredge_protocol.ina3221_sampler",
         "calbredge_protocol.iterative_policy",
         "calbredge_protocol.loader",
         "calbredge_protocol.mock_adapter",

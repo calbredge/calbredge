@@ -237,6 +237,7 @@ def test_calbredge_run_records_the_shape_that_ran(tmp_path):
                 "--protocol",
                 str(protocol),
                 "--offline",
+                "--json",
             ],
         )
 
@@ -270,7 +271,13 @@ def test_calbredge_run_refuses_a_contradicting_protocol(tmp_path):
     )
 
     assert result.exit_code != 0
-    assert "contradicts the model's input 'x'" in (result.output + str(result.exception))
+    output = result.output + str(result.exception)
+    assert (
+        f"The protocol {protocol} has input_shape [1, 3, 224, 224], which differs from "
+        "m.onnx's input 'x', [1, 3, 8, 8], at dimensions 2, 3, which the model fixes. "
+        "Nothing was loaded or measured." in output
+    )
+    assert "Loading model" not in output  # refused before the session is made
 
 
 @pytest.mark.unit

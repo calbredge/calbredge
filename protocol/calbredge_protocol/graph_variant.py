@@ -139,6 +139,25 @@ def load_graph(onnx_path: str | Path) -> onnx.ModelProto:
     return onnx.load(str(path), load_external_data=False)
 
 
+def fp16_typing(model_path: str | Path) -> list[str]:
+    """What makes an ONNX graph FP16-typed: its float16 inputs, and its float16 initializers.
+
+    Read without the external weight data. An empty list is an FP32 (or integer) graph.
+    """
+    graph = load_graph(model_path).graph
+    initializers = {t.name for t in graph.initializer}
+    found = [
+        f"input {value.name!r} is float16"
+        for value in graph.input
+        if value.name not in initializers
+        and value.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16
+    ]
+    fp16 = sum(1 for t in graph.initializer if t.data_type == onnx.TensorProto.FLOAT16)
+    if fp16:
+        found.append(f"{fp16} of its {len(graph.initializer)} initializers are float16")
+    return found
+
+
 def signature_from_model(model: onnx.ModelProto, source_file_sha256: str) -> GraphSignature:
     """Compute the GraphSignature of an already-loaded model."""
     graph = model.graph

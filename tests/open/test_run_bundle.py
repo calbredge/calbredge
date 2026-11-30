@@ -7,7 +7,6 @@ secret redaction, and the `run`/`gate` contracts that must not change.
 
 import importlib.metadata
 import json
-import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -138,7 +137,8 @@ def test_run_console_labels_post_loop_power_and_keeps_the_recorded_values(tmp_pa
         "  Power:   3.08 W avg, 3.10 W peak (provisional: read after the timed loop, not during it)"
     ) in result.stdout
     assert "J/inference" not in result.stdout
-    assert re.search(r'"joules_per_inference": [0-9]', result.stdout)  # the --dry-run JSON
+    (saved,) = (Path.home() / ".calbredge" / "results").glob("*.json")  # the v1 result
+    assert json.loads(saved.read_text())["hardware_metrics"]["joules_per_inference"] is not None
     bundle = _only_bundle(tmp_path / "runs")
     name = "result.json" if (bundle / "result.json").exists() else "result.invalid.json"
     recorded = json.loads((bundle / name).read_text())

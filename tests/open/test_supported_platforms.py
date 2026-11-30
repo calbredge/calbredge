@@ -27,7 +27,7 @@ ROWS = {
     ("x86_64 Linux", "ONNX Runtime (CUDA)"): ("onnxruntime", "cuda", "x86_64"),
     ("x86_64 Linux", "TensorRT"): ("tensorrt", None, "x86_64"),
     ("Rockchip RK3588", "RKNN"): ("rknn", None, "rk3588"),
-    ("Hailo-8", "HailoRT"): ("hailort", None, "hailo8"),
+    ("Hailo-10H", "HailoRT"): ("hailort", None, "hailo10h"),
 }
 # The matrix has no "planned" status: a planned target is unsupported, or has no row yet.
 TIER = {"Supported": {"supported"}, "Results only": {"results_only"}, "Planned": {"unsupported"}}

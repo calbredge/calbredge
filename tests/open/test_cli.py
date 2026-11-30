@@ -12,6 +12,7 @@ paths) plus one CLI-level regression test proving the fix is actually wired in.
 
 import json
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import numpy as np
@@ -194,6 +195,7 @@ class TestRknnCliRuntimeLabelMatchesStoredResult:
                     "--protocol",
                     FAST_PROTOCOL,
                     "--dry-run",
+                    "--json",
                 ],
             )
         assert result.exit_code == 0, (
@@ -252,3 +254,240 @@ class TestAdapterUnloadCalledOnMidRunException:
             "adapter.unload() must be called from run_benchmark's finally block "
             "even when the measurement loop raises mid-run"
         )
+
+
+# ---------------------------------------------------------------------------
+# The protocol's input_shape against the model's, before anything is measured
+# ---------------------------------------------------------------------------
+
+
+class _RecordingTensorRT:
+    """Stands in for TensorRTAdapter at the CLI: records whether it was ever loaded."""
+
+    loaded = False
+    input_names: ClassVar[list[str]] = ["images"]
+    input_dtype = np.float32
+
+    def load_model(self, model_path, input_shape=None, model_hash=None, input_signature=None):
+        type(self).loaded = True
+        raise AssertionError("a refused protocol must not reach the adapter")
+
+    def unload(self):
+        pass
+
+
+@pytest.mark.unit
+class TestTheProtocolShapeIsTheModels:
+    """The guard. On the RK3588 with 0.3.0, yolov8n's project protocol
+    ([1, 3, 640, 640]) ran MobileNetV2 ([1, 3, 224, 224]) on RKNN without error and recorded
+    640; TensorRT silently built the model's shape under such a protocol. Every runtime now
+    refuses before anything is measured, naming both shapes and the protocol file."""
+
+    def _model(self, tmp_path, shape):
+        from tests.open.test_onnx_adapter import _identity
+
+        return _identity(tmp_path / "m.onnx", {"images": shape})
+
+    def test_tensorrt_with_the_default_protocol_on_a_640_model_is_refused_before_load(
+        self, tmp_path
+    ):
+        """The documented `calbredge run --model yolov8n.onnx --runtime tensorrt-fp16` shape:
+        no --protocol, so the default v1.0.yaml (224) on a static 640 model."""
+        model = self._model(tmp_path, [1, 3, 640, 640])
+        _RecordingTensorRT.loaded = False
+        with patch("calbredge.cli.get_adapter", return_value=_RecordingTensorRT()):
+            result = CliRunner().invoke(
+                main, ["run", "--model", str(model), "--runtime", "tensorrt-fp16", "--offline"]
+            )
+        assert result.exit_code == 1
+        assert not _RecordingTensorRT.loaded
+        assert (
+            "The protocol v1.0.yaml has input_shape [1, 3, 224, 224], which differs from "
+            "m.onnx's input 'images', [1, 3, 640, 640], at dimensions 2, 3" in result.output
+        )
+        assert "yolo640.yaml, the bundled protocol with the model's shape" in result.output
+        assert not list((Path.home() / ".calbredge").glob("results/*.json"))
+
+    def _rknn(self, tmp_path, protocol, runtime_dims, runtime="rknn-int8", extra=()):
+        from tests.open.test_rknn_adapter import _with_runtime_input
+
+        model = self._model(tmp_path, [1, 3, 224, 224])
+        Path(f"{model}.rknn.{runtime.split('-')[1]}.default").write_bytes(b"fake rknn")
+        api = _make_rknnlite_mock([np.ones((1, 1000), dtype=np.float32)])
+        _with_runtime_input(api, dims=runtime_dims)
+        with _patch_rknnlite(api):
+            return CliRunner().invoke(
+                main,
+                [
+                    "run",
+                    "--model",
+                    str(model),
+                    "--runtime",
+                    runtime,
+                    "--protocol",
+                    str(protocol),
+                    "--offline",
+                    *extra,
+                ],
+            )
+
+    def test_the_rk3588_bad_run_is_refused(self, tmp_path):
+        from calbredge_protocol.bundled import bundled_protocol_path
+
+        yolo640 = bundled_protocol_path("yolo640.yaml")
+        result = self._rknn(tmp_path, yolo640, [1, 224, 224, 3])
+        assert result.exit_code == 1
+        assert "the protocol's input_shape [1, 3, 640, 640] is not the loaded model's input" in (
+            result.output
+        )
+        assert f"The protocol is {yolo640}." in result.output
+        assert "Benchmarking" not in result.output
+        assert not list((Path.home() / ".calbredge").glob("results/*.json"))
+
+    def test_rknn_records_the_shape_and_what_checked_it(self, tmp_path):
+        from calbredge_protocol.bundled import bundled_protocol_path
+
+        bundles = tmp_path / "runs"
+        result = self._rknn(
+            tmp_path,
+            bundled_protocol_path("v1.0.yaml"),
+            [1, 224, 224, 3],
+            runtime="rknn-fp16",
+            extra=("--bundle-dir", str(bundles)),
+        )
+        assert result.exit_code == 0, result.output
+        (written,) = bundles.glob("*/result*.json")  # an identity graph has no precision
+        recorded = json.loads(written.read_text())
+        protocol = recorded.get("result", recorded)["protocol"]
+        assert protocol["input_shape"] == [1, 3, 224, 224]
+        assert protocol["input_shape_authority"] == "rknn_runtime"
+
+    def test_onnxruntime_records_the_graph_as_what_checked_it(self, tmp_path):
+        model = self._model(tmp_path, [1, 3, 8, 8])
+        protocol = tmp_path / "p.yaml"
+        protocol.write_text(
+            'protocol_version: "1.0"\nwarmup_iterations: 1\nmeasurement_iterations: 3\n'
+            "batch_size: 1\ninput_shape: [1, 3, 8, 8]\n"
+        )
+        bundles = tmp_path / "runs"
+        result = CliRunner().invoke(
+            main,
+            [
+                "run",
+                "--model",
+                str(model),
+                "--runtime",
+                "onnxruntime",
+                "--protocol",
+                str(protocol),
+                "--offline",
+                "--bundle-dir",
+                str(bundles),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        (written,) = bundles.glob("*/result*.json")  # an identity graph has no precision
+        recorded = json.loads(written.read_text())
+        assert recorded.get("result", recorded)["protocol"]["input_shape_authority"] == "onnx_graph"
+
+
+# ---------------------------------------------------------------------------
+# run's output: the result JSON only with --json
+# ---------------------------------------------------------------------------
+
+
+def _conv_run(tmp_path, *extra):
+    from tests.open.fake_hosts import conv_model, conv_protocol
+
+    model = conv_model(tmp_path / "m.onnx")
+    protocol = conv_protocol(tmp_path / "p.yaml")
+    return [
+        "run",
+        "--model",
+        str(model),
+        "--runtime",
+        "mock",
+        "--protocol",
+        str(protocol),
+        "--offline",
+        "--no-bundle",
+        *extra,
+    ]
+
+
+@pytest.mark.unit
+class TestRunPrintsJsonOnlyWhenAsked:
+    def test_without_json_the_summary_is_printed_and_the_result_saved(self, tmp_path):
+        result = CliRunner().invoke(main, _conv_run(tmp_path))
+        assert result.exit_code == 0, result.output
+        assert '"run_id"' not in result.stdout
+        assert "Calbredge Result Summary" in result.stdout
+        (saved,) = (Path.home() / ".calbredge" / "results").glob("*.json")
+        assert json.loads(saved.read_text())["runtime"] == "mock"
+
+    def test_with_json_stdout_is_exactly_the_result_in_a_real_process(self, tmp_path):
+        """A real process, so an adapter's print() and fd-level writes count too."""
+        import subprocess
+        import sys
+
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from calbredge.cli import main; main()",
+                *_conv_run(tmp_path, "--json"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        document = json.loads(done.stdout)  # one document and nothing else
+        assert document["runtime"] == "mock"
+        assert "Calbredge Result Summary" in done.stderr
+        saved = Path.home() / ".calbredge" / "results" / f"{document['run_id']}.json"
+        assert json.loads(saved.read_text())["run_id"] == document["run_id"]
+
+
+@pytest.mark.unit
+class TestTheSummarySaysWhyPowerIsMissing:
+    def test_a_run_without_power_says_so_and_why(self, tmp_path):
+        result = CliRunner().invoke(main, _conv_run(tmp_path))
+        assert result.exit_code == 0, result.output
+        assert (
+            "  Power       not measured: this host has no power telemetry Calbredge reads; "
+            "see `calbredge doctor`" in result.stdout
+        )
+
+    def test_rknn_names_the_external_meter(self):
+        from calbredge.cli import _missing_power_line
+
+        assert "no external meter was read" in _missing_power_line(None, "rknn-fp16")
+
+    def test_a_run_with_power_has_no_such_line(self):
+        from calbredge.cli import _missing_power_line
+        from calbredge_protocol.models import HardwareMetrics
+
+        measured = HardwareMetrics(watts_average=3.1, watts_peak=3.2)
+        assert _missing_power_line(measured, "tensorrt-fp16") is None
+        assert _missing_power_line(HardwareMetrics(), "tensorrt-fp16") is not None
+
+
+@pytest.mark.unit
+def test_the_command_list_gives_each_description_whole():
+    """Click cut most descriptions off mid-sentence at the terminal's width."""
+    result = CliRunner().invoke(main, ["--help"], terminal_width=80)
+    assert result.exit_code == 0, result.output
+    commands = result.output.split("Commands:")[1]
+    assert "..." not in commands
+    assert "Show what a run of this model would record" in commands
+    assert "with power and" in result.output.split("Options:")[0]
+
+
+@pytest.mark.unit
+def test_the_help_and_a_runs_output_have_no_em_dash(tmp_path):
+    for args in (["--help"], ["run", "--help"], _conv_run(tmp_path)):
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert "—" not in result.output, args

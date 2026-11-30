@@ -85,20 +85,49 @@ def derive_graph_contract(model: onnx.ModelProto) -> GraphContract:
     )
 
 
+class InputShapeMismatch(ValueError):
+    """The protocol's input_shape contradicts the model's primary input.
+
+    ``clashes`` holds the positions of the static dimensions that differ, and is empty when
+    the ranks differ.
+    """
+
+    def __init__(self, model_dims: list[int | str], protocol_shape: list[int], clashes: list[int]):
+        self.model_dims, self.protocol_shape, self.clashes = model_dims, protocol_shape, clashes
+        if clashes:
+            where = "dimensions" if len(clashes) > 1 else "dimension"
+            detail = f"at {where} {', '.join(str(j) for j in clashes)}, which the model fixes"
+        else:
+            detail = f"with {len(protocol_shape)} dimensions where the model has {len(model_dims)}"
+        super().__init__(
+            f"the protocol's input_shape {protocol_shape} differs from the model's primary "
+            f"input {model_dims} {detail}"
+        )
+
+
+def _is_dynamic(dim: int | str) -> bool:
+    return not isinstance(dim, int) or dim <= 0
+
+
 def bind_input_shape(
     primary_input_dims: list[int | str], protocol_input_shape: list[int]
 ) -> list[int]:
-    """Static dims come from the graph; dynamic (named) dims from the protocol."""
-    if len(primary_input_dims) != len(protocol_input_shape):
-        raise ValueError(
-            f"model's primary input has {len(primary_input_dims)} dimensions "
-            f"{primary_input_dims}, protocol input_shape has {len(protocol_input_shape)} "
-            f"{protocol_input_shape}"
-        )
-    return [
-        d if isinstance(d, int) else p
-        for d, p in zip(primary_input_dims, protocol_input_shape, strict=True)
+    """The shape that runs: static dims from the graph, dynamic (named) dims from the protocol.
+
+    Raises:
+        InputShapeMismatch: If the protocol has another rank than the model's primary input,
+            or differs from one of its static dimensions. The protocol's value is never
+            replaced by the model's: a run would feed one shape and record another.
+    """
+    dims, shape = list(primary_input_dims), list(protocol_input_shape)
+    if len(dims) != len(shape):
+        raise InputShapeMismatch(dims, shape, [])
+    clashes = [
+        j for j, (d, p) in enumerate(zip(dims, shape, strict=True)) if not _is_dynamic(d) and d != p
     ]
+    if clashes:
+        raise InputShapeMismatch(dims, shape, clashes)
+    return shape
 
 
 def load_graph_contract(

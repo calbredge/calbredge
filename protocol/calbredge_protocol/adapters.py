@@ -75,6 +75,17 @@ def classify_run(p50: float, p99: float) -> tuple[str, str | None]:
     return "stable", None
 
 
+def _tegrastats_reading(pattern: str, line: str) -> float | None:
+    """The pattern's number in one tegrastats line, or None: a malformed field is no reading."""
+    m = re.search(pattern, line)
+    if m is None:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
 class RuntimeAdapter(ABC):
     """Abstract base class for Calbredge runtime adapters.
 
@@ -240,15 +251,16 @@ class RuntimeAdapter(ABC):
         gpu_temps: list[float] = []
         cpu_temps: list[float] = []
         for line in lines:
-            m = re.search(r"VDD_IN\s+(\d+)mW/\d+mW", line)
-            if m:
-                watts_samples.append(int(m.group(1)) / 1000.0)
-            m = re.search(r"gpu@([\d.]+)C", line)
-            if m:
-                gpu_temps.append(float(m.group(1)))
-            m = re.search(r"cpu@([\d.]+)C", line)
-            if m:
-                cpu_temps.append(float(m.group(1)))
+            milliwatts = _tegrastats_reading(r"VDD_IN\s+(\d+)mW/\d+mW", line)
+            # VDD_IN is never 0 on a running module: a 0 is no reading, as on the INA3221 path.
+            if milliwatts:
+                watts_samples.append(milliwatts / 1000.0)
+            gpu = _tegrastats_reading(r"gpu@(\d+(?:\.\d+)?)C", line)
+            if gpu is not None:
+                gpu_temps.append(gpu)
+            cpu = _tegrastats_reading(r"cpu@(\d+(?:\.\d+)?)C", line)
+            if cpu is not None:
+                cpu_temps.append(cpu)
         if not watts_samples and not gpu_temps and not cpu_temps:
             return None
         watts_average = sum(watts_samples) / len(watts_samples) if watts_samples else None

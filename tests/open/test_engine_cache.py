@@ -25,6 +25,7 @@ from calbredge_protocol.engine_cache import (
 from calbredge_protocol.result_v2 import ResultV2
 from calbredge_protocol.tensorrt_adapter import TensorRTAdapter
 
+from tests.open.calibration_images import calibration_kwargs, calibrator_read_to_the_end
 from tests.open.test_tensorrt_adapter import (
     _engines,
     _make_builder_mock,
@@ -54,8 +55,8 @@ def trt_env():
         yield SimpleNamespace(trt=trt, builder=builder, runtime=runtime, network=network)
 
 
-def _load(path, precision="fp16", **kwargs):
-    adapter = TensorRTAdapter(precision=precision)
+def _load(path, precision="fp16", calibration=None, **kwargs):
+    adapter = TensorRTAdapter(precision=precision, **(calibration or {}))
     adapter.load_model(path, **kwargs)
     return adapter
 
@@ -101,13 +102,12 @@ def test_retrained_model_same_io_is_rebuilt_never_reused(tmp_path, trt_env):
 
 
 def test_different_calibration_rebuilds(tmp_path, trt_env, monkeypatch):
-    model = _write_onnx(tmp_path / "m.onnx")
-    with patch("calbredge_protocol.tensorrt_adapter._make_calibrator"):
-        a = _load(model, precision="int8")
-        monkeypatch.setattr(
-            trt_adapter, "INT8_CALIBRATION", {**trt_adapter.INT8_CALIBRATION, "n_calib": 1000}
-        )
-        b = _load(model, precision="int8")
+    """Another calibration recipe on the same images is another engine."""
+    model, images = _write_onnx(tmp_path / "m.onnx"), calibration_kwargs(tmp_path)
+    with patch.object(trt_adapter, "_make_calibrator", side_effect=calibrator_read_to_the_end):
+        a = _load(model, precision="int8", calibration=images)
+        monkeypatch.setitem(trt_adapter.INT8_CALIBRATION, "batch_size", 2)
+        b = _load(model, precision="int8", calibration=images)
     assert _built(trt_env) == 2
     assert a._engine_build["calibration_digest"] != b._engine_build["calibration_digest"]
 
@@ -323,3 +323,35 @@ def test_engine_build_must_come_from_the_same_model():
     data["candidate"]["engine_build"]["built_from_model_hash"] = "d" * 64
     with pytest.raises(ValueError, match="built from a different model"):
         ResultV2.model_validate(data)
+
+
+_STATIC_640 = [{"name": "images", "dtype": "float32", "shape": [1, 3, 640, 640]}]
+
+
+class TestTheProtocolShapeAgainstTheModel:
+    """The guard on TensorRT: a static dimension used to replace the protocol's
+    without a word, so an engine was built for the model's shape under a protocol naming
+    another. The profile is resolved before the cache lookup and any build."""
+
+    def test_a_static_contradiction_is_refused(self):
+        with pytest.raises(ValueError, match=r"\[1, 3, 224, 224\] differs from the model's input"):
+            resolve_input_profile(_STATIC_640, [1, 3, 224, 224])
+
+    def test_another_rank_is_refused(self):
+        with pytest.raises(ValueError, match="differs from the model's input 'images'"):
+            resolve_input_profile(_STATIC_640, [1, 3, 640])
+
+    def test_a_layout_swap_is_refused(self):
+        with pytest.raises(ValueError, match="differs"):
+            resolve_input_profile(_STATIC_640, [1, 640, 640, 3])
+
+    def test_the_matching_shape_and_dynamic_dims_still_resolve(self):
+        assert resolve_input_profile(_STATIC_640, [1, 3, 640, 640])["images"]["opt"] == [
+            1,
+            3,
+            640,
+            640,
+        ]
+        dynamic = [{"name": "x", "dtype": "float32", "shape": ["N", 3, 8, 8]}]
+        assert resolve_input_profile(dynamic, [4, 3, 8, 8])["x"]["min"] == [4, 3, 8, 8]
+        assert resolve_input_profile(dynamic, None)["x"]["min"] == [1, 3, 8, 8]

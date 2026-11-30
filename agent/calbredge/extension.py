@@ -53,6 +53,7 @@ __all__ = [
     "put_init_file",
     "read_project",
     "result_json_text",
+    "run_calibration",
     "set_baseline",
     "write_run_bundle",
 ]
@@ -68,6 +69,9 @@ execute_benchmark = _cli._execute_benchmark
 build_run_v2 = _cli._build_run_v2
 #: Supported interface for the gate package: write a finished run's bundle.
 write_run_bundle = _cli._write_run_bundle
+#: Supported interface for the gate package: a TensorRT INT8 candidate's calibration inputs,
+#: each flag else the project's value, as `run` resolves them.
+run_calibration = _cli._run_calibration
 #: Supported interface for the gate package: load a protocol file, or the bundled default.
 load_protocol_or_default = _cli._load_protocol_or_default
 #: Supported interface for the gate package: the click command class the CLI's commands use.

@@ -123,7 +123,13 @@ def inspect_model(
         telemetry_measurement_boundary=None,
         root=root,
     )
-    protocol_fields = protocol_section(protocol, contract)
+    # An RKNN model's shape is checked at load against the loaded model, whose input may be
+    # the transposed layout of the ONNX's (rknn_adapter.py), so the graph doesn't decide it here.
+    protocol_fields = protocol_section(
+        protocol,
+        contract,
+        input_shape=list(protocol.input_shape) if runtime_family(label) == "rknn" else None,
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,

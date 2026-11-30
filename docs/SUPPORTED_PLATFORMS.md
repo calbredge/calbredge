@@ -20,20 +20,17 @@ supported combinations only. How it works: `docs/HOW_IT_WORKS.md`. Getting start
 |---|---|---|---|
 | NVIDIA Jetson | TensorRT | FP16 | Supported |
 | NVIDIA Jetson | TensorRT | FP32 | Supported |
-| NVIDIA Jetson | TensorRT | INT8 | Results only |
+| NVIDIA Jetson | TensorRT | INT8 | Supported |
 | NVIDIA Jetson | ONNX Runtime (CUDA) | any | Results only |
 | x86_64 Linux | ONNX Runtime (CPU) | any | Results only |
 | x86_64 Linux | ONNX Runtime (CUDA) | any | Results only |
 | x86_64 Linux | TensorRT | any | Results only |
 | Rockchip RK3588 | RKNN | FP16 | Supported |
 | Rockchip RK3588 | RKNN | INT8 | Results only |
-| Hailo-8 | HailoRT | INT8 | Planned |
+| Hailo-10H | HailoRT | INT8 | Planned |
 
 Why the results-only rows aren't supported yet:
 
-- **Jetson, TensorRT INT8:** INT8 engines are calibrated on random noise, not representative
-  data, so their numbers don't stand for the model you'd ship. They are supported once
-  calibration on real data exists.
 - **Jetson, ONNX Runtime (CUDA):** this path hasn't been validated on a Jetson.
 - **x86_64, ONNX Runtime (CPU):** there is no rule for when x86 clocks count as pinned, so
   results record `clocks_pinned` as null, and how the hardware is identified hasn't been
@@ -46,7 +43,7 @@ Why the results-only rows aren't supported yet:
 
 Planned targets:
 
-- **Hailo-8 (HailoRT):** INT8 only, so it needs an output-fidelity check before it can be supported.
+- **Hailo-10H (HailoRT):** INT8 only, so it needs an output-fidelity check before it can be supported.
 
 ## Rockchip RK3588, RKNN FP16 (supported)
 
@@ -69,25 +66,30 @@ Validated on a Jetson Orin Nano Super with JetPack 6.2 (Python 3.10, TensorRT 10
 mode can be used: choose the one your product deploys in; every run must use the same one. Setup:
 `docs/QUICKSTART.md`, and `docs/JETSON_SETUP.md` for details.
 
+**INT8.** Engines calibrate on your own images with TensorRT's MinMax calibrator. `calbredge
+fidelity` measures how closely their outputs follow the FP32 model, on other images. INT8 is
+supported on that measurement, so judge an INT8 run on its fidelity as well as its speed.
+Steps: `docs/QUICKSTART.md`, "INT8 on your own images".
+
 **What is measured, for every run:**
 
 | What | How |
 |---|---|
 | Latency | Every measured iteration is timed individually, after warm-up; the run records p50, p90, p99, mean and standard deviation, and whether the run was stable |
 | Throughput | Inferences per second at the median: batch size divided by the p50 latency |
-| Power | The module's `VDD_IN` rail, read with `tegrastats`: the Jetson module's input, not the whole carrier board. Average and peak watts |
+| Power | The module's `VDD_IN` rail, the Jetson module's input, not the whole carrier board: read from its INA3221 power monitor across the timed loop (TensorRT), or with `tegrastats` after it (ONNX Runtime, or when the INA3221 can't be read). Average and peak watts, and energy over the timed loop |
 | Energy per inference | Average power multiplied by the p50 latency |
-| Temperature | Peak GPU temperature (CPU if the GPU's isn't reported), from `tegrastats` |
+| Temperature | GPU temperature (CPU if the GPU's can't be read) at the start and end of the timed loop and its peak; with `tegrastats`, the peak only |
 | Thermal throttling | Flagged when the peak temperature exceeds 85 °C |
 | Performance state | The power mode, and whether the CPU and GPU speeds were locked; the memory speed too where it can be read (it needs root) |
 | What ran | Hashes of the model and the TensorRT engine, the TensorRT version, the protocol and its digest |
 
 **Known limits:**
 
-- **Power is read after the timed loop, not during it.** The power reading is a short sample
-  taken once the measured iterations have finished, so it describes the target just after the
-  work rather than during it. Until power is sampled across the timed loop itself, treat power
-  and energy figures as approximate; latency is unaffected.
+- **ONNX Runtime's power is read after the timed loop, not during it.** So is TensorRT's when
+  the INA3221 can't be read (`calbredge doctor` says so). That reading describes the target
+  just after the work, so treat those power and energy figures as approximate; latency is
+  unaffected.
 - **Thermal throttling is inferred from temperature.** It is not read from the clock governor.
-- **INT8 is results only** until calibration on real data exists (see above).
+- **RKNN INT8 is results only** (see above).
 - **One measurement at a time.** Two measurements on one target at once skew each other.

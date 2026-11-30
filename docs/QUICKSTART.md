@@ -33,14 +33,14 @@ What each of these terms means: `docs/HOW_IT_WORKS.md`.
 |---|---|---|---|
 | NVIDIA Jetson | TensorRT | FP16 | Supported |
 | NVIDIA Jetson | TensorRT | FP32 | Supported |
-| NVIDIA Jetson | TensorRT | INT8 | Results only |
+| NVIDIA Jetson | TensorRT | INT8 | Supported |
 | NVIDIA Jetson | ONNX Runtime (CUDA) | any | Results only |
 | x86_64 Linux | ONNX Runtime (CPU) | any | Results only |
 | x86_64 Linux | ONNX Runtime (CUDA) | any | Results only |
 | x86_64 Linux | TensorRT | any | Results only |
 | Rockchip RK3588 | RKNN | FP16 | Supported |
 | Rockchip RK3588 | RKNN | INT8 | Results only |
-| Hailo-8 | HailoRT | INT8 | Planned |
+| Hailo-10H | HailoRT | INT8 | Planned |
 
 *Supported* means the measurement is validated on that target; *results only* runs are
 measured and recorded, but part of the measurement is not validated yet; *planned* targets
@@ -186,11 +186,42 @@ calbredge run --model models/<your model>.onnx --runtime tensorrt-fp16 --protoco
 ```
 
 `--offline` guarantees no network calls: the result stays on the target. The run warms the
-model up, times every measured iteration individually, prints the result as JSON, and ends with
-a summary. On a Jetson a `Hardware Metrics` block follows the summary, with power and
-temperature: both are read just after the timed loop, so they are provisional until they are
-sampled during it. What the summary says:
+model up, times every measured iteration individually, saves the result, and ends with a
+summary (with `--json` the result is also printed as JSON on stdout, and everything else goes to
+stderr). On a Jetson a `Hardware Metrics` block follows the summary, with power and
+temperature read across the timed loop. What the summary says:
 [Reading and comparing results](#reading-and-comparing-results).
+
+### INT8 on your own images
+
+TensorRT INT8 calibrates on a folder of your images: 50 or more, 300 or more recommended.
+Declare how an image becomes the model's input; Calbredge assumes none. For a YOLOv8 export:
+
+```yaml
+# preprocessing.yaml
+channel_order: rgb
+layout: nchw
+resize: letterbox
+pad_value: 114
+mean: [0, 0, 0]
+std: [255, 255, 255]
+```
+
+```bash
+calbredge run --model models/<your model>.onnx --runtime tensorrt-int8 --protocol .calbredge/protocol.yaml --calibration-images images/calib --preprocessing preprocessing.yaml --offline
+```
+
+Then measure how closely the INT8 outputs follow the FP32 model, on 200 or more other images
+(500 or more recommended):
+
+```bash
+calbredge fidelity --model models/<your model>.onnx --runtime tensorrt-int8 --protocol .calbredge/protocol.yaml --preprocessing preprocessing.yaml --calibration-images images/calib --fidelity-images images/fidelity --task yolov8_detector --score-threshold 0.25 --nms-iou 0.45 --presence-min-images 5
+```
+
+A classifier takes `--task classifier` and no detector options. The project file's
+`calibration_images`, `fidelity_images`, `preprocessing` and `fidelity` keys can replace the
+flags. On a Jetson, the gate judges INT8 on its output fidelity as well as its speed
+(`docs/SUPPORTED_PLATFORMS.md`).
 
 ## Rockchip RK3588, RKNN
 
@@ -313,8 +344,9 @@ calbredge run --model models/<your model>.onnx --runtime rknn-fp16 --protocol .c
 record runs with a warning, and its result does not show which model it was built from.
 
 `--offline` guarantees no network calls: the result stays on the board. The run warms the
-model up, times every measured iteration individually, prints the result as JSON, and ends with
-a summary. What the summary says:
+model up, times every measured iteration individually, saves the result, and ends with a
+summary (with `--json` the result is also printed as JSON on stdout, and everything else goes to
+stderr). What the summary says:
 [Reading and comparing results](#reading-and-comparing-results).
 
 ## x86_64 Linux, ONNX Runtime
@@ -408,7 +440,9 @@ hint and not as a result. `Status` is `stable` unless p99 is more than twice the
 (`inconclusive`) or more than three times (`unstable`); such a run is too noisy to use, so
 check nothing else is using the target and run again. `Clocks` should say `pinned`: with
 unlocked speeds the timings move with the processor's speed. On x86 it says `not determined`,
-because the speeds can't be locked there.
+because the speeds can't be locked there. A run that measured no power has a `Power` line
+saying why (on an RK3588, no external meter was read; on x86, there is nothing to read), and
+`calbredge doctor` says what is missing.
 
 **Comparing two runs.** Calbredge has no compare command: you compare the p50 of two results,
 after checking in each bundle's `result.json` that the runs were made the same way. A

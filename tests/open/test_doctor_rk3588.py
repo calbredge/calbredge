@@ -194,3 +194,40 @@ def test_a_user_outside_the_groups_is_told_to_join_them(board, tmp_path):
 def test_one_node_the_user_can_open_is_enough(board, tmp_path):
     (board / "dev/dri/renderD128").chmod(0o000)
     assert _named(board, tmp_path)["NPU access"].status == "ok"
+
+
+def _meter(root: Path, vendor: str = "5fc9", product: str = "0063") -> None:
+    device = root / "sys" / "bus" / "usb" / "devices" / "1-1"
+    device.mkdir(parents=True, exist_ok=True)
+    (device / "idVendor").write_text(f"{vendor}\n")
+    (device / "idProduct").write_text(f"{product}\n")
+
+
+def test_power_names_the_external_meter_when_it_is_attached(board, tmp_path, monkeypatch):
+    """The RK3588 measures power with an external KM003C, not tegrastats."""
+    _meter(board)
+    monkeypatch.setattr(
+        doctor, "_has_module", lambda name: name in {"rknnlite", "numpy", "onnx", "usb"}
+    )
+    power = _named(board, tmp_path)["power telemetry"]
+    assert power.status == "ok"
+    assert power.detail.startswith("external meter: KM003C on USB")
+    assert "tegrastats" not in power.detail
+
+
+def test_power_warns_when_the_meter_is_attached_without_pyusb(board, tmp_path):
+    _meter(board)
+    power = _named(board, tmp_path)["power telemetry"]
+    assert power.status == "warn"
+    assert "pyusb is not installed" in power.detail
+    assert power.fix == 'pip install "calbredge-protocol[power-meter]"'
+
+
+@pytest.mark.parametrize("other", [None, ("1d6b", "0002")], ids=["no usb", "another device"])
+def test_power_says_what_is_missing_without_a_meter(board, tmp_path, other):
+    if other is not None:
+        _meter(board, *other)
+    power = _named(board, tmp_path)["power telemetry"]
+    assert power.status == "ok"  # the meter is optional; latency is unaffected
+    assert power.detail.startswith("no external meter: power and energy will be null")
+    assert "not applicable" not in power.detail

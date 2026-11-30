@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from calbredge_protocol.derive_v2 import UNDETERMINED_REASON, clocks_pinned
 from calbredge_protocol.engine_cache import ENGINE_SUFFIX, RECORD_SUFFIX, compute_build_key
+from calbredge_protocol.ina3221_sampler import discover_rail
 from calbredge_protocol.support_matrix import execution_provider_for, lookup, status_of
 
 import calbredge
@@ -272,15 +273,76 @@ def _onnx_protobuf() -> Check:
     return Check("onnx", "ok", detail)
 
 
-def _tegrastats(jetson: bool) -> Check:
+_ONNX_SNAPSHOT = "ONNX Runtime always uses the post-loop snapshot"
+
+
+# The KM003C USB power meter the RK3588 adapter samples (calbredge_protocol.power_meter).
+_KM003C = ("5fc9", "0063")
+
+
+def _km003c_attached(root: Path) -> bool:
+    """Whether a KM003C is on the USB bus, read from sysfs without opening it: only one
+    process may hold the meter, and a run may be using it."""
+    for vendor in (root / "sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            ids = (vendor.read_text().strip(), (vendor.parent / "idProduct").read_text().strip())
+        except OSError:
+            continue
+        if ids == _KM003C:
+            return True
+    return False
+
+
+def _external_meter(root: Path) -> Check:
+    """The RK3588 has no on-chip power rail: power comes from a KM003C on the board's input."""
+    attached, pyusb = _km003c_attached(root), _has_module("usb")
+    if attached and pyusb:
+        return Check(
+            "power telemetry",
+            "ok",
+            "external meter: KM003C on USB; board-input power is sampled during the timed loop",
+        )
+    if attached:
+        return Check(
+            "power telemetry",
+            "warn",
+            "KM003C on USB, but pyusb is not installed: power and energy will be null "
+            "(latency is unaffected)",
+            'pip install "calbredge-protocol[power-meter]"',
+        )
+    return Check(
+        "power telemetry",
+        "ok",
+        "no external meter: power and energy will be null (latency is unaffected); "
+        "attach a KM003C to the board's USB-C input to measure board-input power",
+    )
+
+
+def _power_sampler(root: Path, jetson: bool, rk3588: bool = False) -> Check:
+    """Which power sampler a run will use: the run's own rail discovery decides."""
+    if rk3588:
+        return _external_meter(root)
     if not jetson:
         return Check("power telemetry", "ok", "not applicable (no tegrastats on this host)")
+    rail = discover_rail("VDD_IN", root)
+    if rail.paths is not None:
+        return Check(
+            "power telemetry",
+            "ok",
+            f"power sampler: ina3221_sysfs, windowed_bracket, module_rail; {_ONNX_SNAPSHOT}",
+        )
     if _which("tegrastats") is not None:
-        return Check("power telemetry", "ok", "tegrastats present; power_domain module_rail")
+        return Check(
+            "power telemetry",
+            "warn",
+            f"tegrastats post-loop snapshot (power provisional): {rail.reason}; {_ONNX_SNAPSHOT}",
+            "check the INA3221 driver: ls /sys/bus/i2c/drivers/ina3221/*/hwmon/hwmon*",
+        )
     return Check(
         "power telemetry",
         "warn",
-        "tegrastats not found: power and energy will be null (latency is unaffected)",
+        f"power and energy will be null (latency is unaffected): {rail.reason}, "
+        "and tegrastats not found",
         "install JetPack's tegrastats (nvidia-l4t-tools)",
     )
 
@@ -633,7 +695,7 @@ def run_checks(
         _pycuda(jetson),
         _numpy(jetson),
         _onnx_protobuf(),
-        _tegrastats(jetson),
+        _power_sampler(root, jetson, rk3588=platform_name == "rk3588"),
     ]
     if platform_name == "rk3588":
         checks += [_rknn_binding(), _librknnrt(root), _npu_access(root)]

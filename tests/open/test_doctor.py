@@ -39,8 +39,20 @@ def jetson_probes(monkeypatch):
     return {"modules": modules, "dists": dists, "present": present}
 
 
-def _checks(tmp_path, *, pinned: bool, **kwargs) -> list[Check]:
+def _add_ina3221(root):
+    """The Orin's INA3221 hwmon device, with VDD_IN on channel 1, as the sampler finds it."""
+    hwmon = root / "sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon1"
+    hwmon.mkdir(parents=True)
+    for channel, label in ((1, "VDD_IN"), (2, "VDD_CPU_GPU_CV"), (3, "VDD_SOC")):
+        (hwmon / f"in{channel}_label").write_text(label + "\n")
+        (hwmon / f"in{channel}_input").write_text("5000\n")
+        (hwmon / f"curr{channel}_input").write_text("1000\n")
+
+
+def _checks(tmp_path, *, pinned: bool, ina3221: bool = True, **kwargs) -> list[Check]:
     root = build_jetson_orin(tmp_path / "root", pinned=pinned)
+    if ina3221:
+        _add_ina3221(root)
     return run_checks(root=root, home=tmp_path / "home", system_metadata=dict, **kwargs)
 
 
@@ -58,11 +70,15 @@ def test_pinned_jetson_is_ready(tmp_path, jetson_probes):
         "nvidia_jetson_orin_nano_engineering_reference_developer_kit_super (device_tree)"
     )
     assert named["JetPack"].detail == "L4T 36.4.7, CUDA 12.6.11"
-    assert "module_rail" in named["power telemetry"].detail
+    assert named["power telemetry"].status == "ok"
+    assert named["power telemetry"].detail == (
+        "power sampler: ina3221_sysfs, windowed_bracket, module_rail; "
+        "ONNX Runtime always uses the post-loop snapshot"
+    )
     tiers = named["support tier"].detail
     assert "linux/jetson" in tiers
     assert "tensorrt-fp16 supported" in tiers
-    assert "tensorrt-int8 results_only" in tiers
+    assert "tensorrt-int8 supported" in tiers
     assert report_text(checks).endswith("Ready.")
 
 
@@ -126,11 +142,72 @@ def test_broken_jetson_stack_fails_with_its_fix(tmp_path, jetson_probes, change,
     assert exit_code(checks) == 7
 
 
-def test_missing_tegrastats_is_a_warning_not_a_failure(tmp_path, jetson_probes, monkeypatch):
+def _assert_ready(checks):
+    """A power warning never changes the verdict: Ready, exit 0, in text and in JSON."""
+    assert exit_code(checks) == 0
+    assert report_text(checks).splitlines()[-1] == "Ready."
+    document = json.loads(report_json(checks))
+    assert document["ready"] is True
+    assert document["exit_code"] == 0
+    return {c["name"]: c for c in document["checks"]}
+
+
+def test_a_readable_ina3221_with_tegrastats_absent_is_still_the_sampler(
+    tmp_path, jetson_probes, monkeypatch
+):
     monkeypatch.setattr(doctor, "_which", lambda cmd: None)
     checks = _checks(tmp_path, pinned=True)
-    assert _by_name(checks)["power telemetry"].status == "warn"
-    assert exit_code(checks) == 0
+    check = _by_name(checks)["power telemetry"]
+    assert check.status == "ok"
+    assert check.detail.startswith("power sampler: ina3221_sysfs, windowed_bracket, module_rail")
+    assert _assert_ready(checks)["power telemetry"]["status"] == "ok"
+
+
+def test_no_ina3221_with_tegrastats_warns_of_the_snapshot(tmp_path, jetson_probes):
+    checks = _checks(tmp_path, pinned=True, ina3221=False)
+    check = _by_name(checks)["power telemetry"]
+    assert check.status == "warn"
+    assert check.detail == (
+        "tegrastats post-loop snapshot (power provisional): "
+        "no INA3221 hwmon device under /sys/bus/i2c/drivers/ina3221; "
+        "ONNX Runtime always uses the post-loop snapshot"
+    )
+    assert check.fix is not None
+    assert "ina3221" in check.fix
+    as_json = _assert_ready(checks)["power telemetry"]
+    assert as_json == {
+        "name": check.name,
+        "status": "warn",
+        "detail": check.detail,
+        "fix": check.fix,
+    }
+
+
+def test_an_unreadable_vdd_in_is_reported_with_its_reason(tmp_path, jetson_probes):
+    root = build_jetson_orin(tmp_path / "root", pinned=True)
+    _add_ina3221(root)
+    (root / "sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon1/curr1_input").write_text("-3\n")
+    checks = run_checks(root=root, home=tmp_path / "home", system_metadata=dict)
+    check = _by_name(checks)["power telemetry"]
+    assert check.status == "warn"
+    assert check.detail.startswith("tegrastats post-loop snapshot (power provisional): VDD_IN's ")
+    assert "curr1_input is not an integer: '-3'" in check.detail
+    _assert_ready(checks)
+
+
+def test_neither_ina3221_nor_tegrastats_warns_that_power_is_null(
+    tmp_path, jetson_probes, monkeypatch
+):
+    monkeypatch.setattr(doctor, "_which", lambda cmd: None)
+    checks = _checks(tmp_path, pinned=True, ina3221=False)
+    check = _by_name(checks)["power telemetry"]
+    assert check.status == "warn"
+    assert check.detail == (
+        "power and energy will be null (latency is unaffected): "
+        "no INA3221 hwmon device under /sys/bus/i2c/drivers/ina3221, and tegrastats not found"
+    )
+    assert check.fix == "install JetPack's tegrastats (nvidia-l4t-tools)"
+    assert _assert_ready(checks)["power telemetry"]["status"] == "warn"
 
 
 def test_config_values_are_never_printed(tmp_path, jetson_probes):
@@ -201,6 +278,8 @@ def test_x86_host_with_onnxruntime_is_ready_and_reports_results_only(
     assert "gating needs a supported combination" in support.detail
     assert "JetPack" not in named
     assert named["TensorRT"].status == "ok"  # not needed off Jetson
+    power = named["power telemetry"]
+    assert (power.status, power.detail) == ("ok", "not applicable (no tegrastats on this host)")
     assert exit_code(checks) == doctor.EXIT_READY
     assert report_text(checks).endswith("Ready.")
 

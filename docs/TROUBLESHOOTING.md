@@ -208,14 +208,108 @@ provider: CPUExecutionProvider    ← falling back to CPU
 [TensorRT] Assertion min_ <= max_ failed at quantizationBase.cpp
 ```
 
-**Cause:** YOLOv8n's architecture is unusually sensitive to random-noise INT8 calibration data. The activation ranges computed from noise inputs are degenerate, causing TensorRT's quantization pass to assert.
+**Cause:** the model was exported in FP16: its input and weights are float16. TensorRT
+calibrates INT8 from an FP32 graph, and its quantization pass fails on an FP16 export, whatever
+the calibration images. Calbredge refuses INT8 for such a graph before calibrating, naming
+its float16 input or initializers.
 
-**Fix:** Use `tensorrt-fp16` instead: it delivers near-identical throughput with no reliability issues:
+**Fix:** export the model in FP32 (with Ultralytics, without `half=True`) and calibrate that.
+To measure this file as it is, use `tensorrt-fp16`:
 ```bash
-calbredge run --model yolov8n.onnx --runtime tensorrt-fp16
+calbredge run --model yolov8n.onnx --runtime tensorrt-fp16 --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 ```
 
-Real calibration data (representative inference inputs) would likely resolve this, but it is not yet implemented in Calbredge.
+---
+
+### TensorRT INT8: no calibration images
+
+**Error:**
+```
+Benchmark failed: TensorRT INT8 needs a folder of your own calibration images and their declared preprocessing; none was given. …
+```
+
+**Cause:** INT8 calibrates only on your images, never on noise.
+
+**Fix:** pass `--calibration-images <folder>`, or set the project's `calibration_images`.
+
+---
+
+### TensorRT INT8: no preprocessing declared
+
+**Error:**
+```
+Benchmark failed: TensorRT INT8 calibration: no preprocessing is declared for these images, and none is assumed: …
+```
+
+**Cause:** Calbredge never guesses how an image becomes the model's input.
+
+**Fix:** pass `--preprocessing <file>`, or set the project's `preprocessing`. The file's fields:
+`docs/QUICKSTART.md`, "INT8 on your own images".
+
+---
+
+### TensorRT INT8: fewer than 50 images
+
+**Error:**
+```
+Benchmark failed: TensorRT INT8 calibration needs at least 50 images; <folder> holds <n>
+```
+
+**Cause:** too few images to calibrate on.
+
+**Fix:** add images like the ones the model will see: 300 or more.
+
+---
+
+### `calbredge fidelity`: fewer than 200 images
+
+**Error:**
+```
+Error: the fidelity set <folder> holds <n> images; fidelity needs at least 200 (and 500 or more is recommended)
+```
+
+**Cause:** too few images to measure fidelity on.
+
+**Fix:** add images to `--fidelity-images`: 500 or more.
+
+---
+
+### `calbredge fidelity`: images shared with calibration
+
+**Error:**
+```
+Error: the calibration and fidelity folders share <n> image(s) (…); fidelity must be measured on images the calibration never saw
+```
+
+**Cause:** an image the engine calibrated on would flatter its fidelity.
+
+**Fix:** remove the named images from one of the two folders.
+
+---
+
+### `calbredge fidelity`: INT8 without its calibration folder
+
+**Error:**
+```
+Error: a TensorRT INT8 candidate needs its calibration folder: …
+```
+
+**Cause:** fidelity loads the engine calibrated on that folder, and checks no image is shared.
+
+**Fix:** pass `--calibration-images`, the folder `calbredge run` calibrated on.
+
+---
+
+### `calbredge fidelity`: a detector without its parameters
+
+**Error:**
+```
+Error: a yolov8_detector needs --score-threshold, --nms-iou, --presence-min-images (or the project's fidelity block); none has a default
+```
+
+**Cause:** the detector's measuring parameters change the result, so none is assumed.
+
+**Fix:** pass all three, or set them in the project's `fidelity` block.
 
 ---
 
@@ -230,7 +324,7 @@ Real calibration data (representative inference inputs) would likely resolve thi
 
 **Fix:** Use `tensorrt-fp16`:
 ```bash
-calbredge run --model yolov8n_seg.onnx --runtime tensorrt-fp16
+calbredge run --model yolov8n_seg.onnx --runtime tensorrt-fp16 --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 ```
 
 ---
@@ -243,11 +337,11 @@ calbredge run --model yolov8n_seg.onnx --runtime tensorrt-fp16
 region should have been removed from Graph::regions
 ```
 
-**Cause:** RT-DETR's transformer attention graph structure is incompatible with TensorRT's INT8 quantization pass when using random-noise calibration data.
+**Cause:** RT-DETR's transformer attention graph structure is incompatible with TensorRT's INT8 quantization pass. This was seen with random-noise calibration and has not been tried with real calibration images.
 
 **Fix:** Use `tensorrt-fp16`:
 ```bash
-calbredge run --model rtdetr_s.onnx --runtime tensorrt-fp16
+calbredge run --model rtdetr_s.onnx --runtime tensorrt-fp16 --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 ```
 
 ---
@@ -458,17 +552,25 @@ Work through this checklist before assuming a regression:
 
 ---
 
-### `The protocol's input_shape ... contradicts the model's input`
+### `The protocol ... has input_shape ..., which differs from ...'s input`
 
-**Error (ONNX Runtime):**
+**Error (TensorRT, ONNX Runtime):**
 ```
-Benchmark failed: The protocol's input_shape [1, 3, 224, 224] contradicts the model's input 'images', [1, 3, 640, 640], at dimensions 2, 3, which the model fixes. Use --protocol <venv>/lib/python3.10/site-packages/calbredge_protocol/protocols/yolo640.yaml, the bundled protocol with the model's shape [1, 3, 640, 640], or another protocol whose input_shape matches the model's static dimensions.
+Configuration error: The protocol v1.0.yaml has input_shape [1, 3, 224, 224], which differs from yolov8n.onnx's input 'images', [1, 3, 640, 640], at dimensions 2, 3, which the model fixes. Nothing was loaded or measured. Use --protocol <venv>/lib/python3.10/site-packages/calbredge_protocol/protocols/yolo640.yaml, the bundled protocol with the model's shape [1, 3, 640, 640], or another protocol whose input_shape matches the model.
+```
+
+**Error (RKNN):**
+```
+Configuration error: Refusing to run mobilenetv2.onnx.rknn.fp16.default: the protocol's input_shape [1, 3, 640, 640] is not the loaded model's input, [1, 224, 224, 3] (NHWC) or [1, 3, 224, 224] (NCHW). RKNN would read part of the buffer, or past it, and the result would record a shape that didn't run. Use a protocol whose input_shape is the model's. The protocol is .calbredge/protocol.yaml.
 ```
 
 **Cause:** the protocol's `input_shape` has another rank than the model's first input, or
-differs from one of its static dimensions. ONNX Runtime feeds the model's static dimensions and
-takes only the dynamic ones from the protocol, so it refuses rather than run one shape and
-record another.
+differs from one of its static dimensions. Without a `--protocol`, and outside a project, the
+protocol is the bundled `v1.0.yaml`, `[1, 3, 224, 224]`. A project's protocol is the one
+`calbredge init` chose for its model, so another model in the same project needs its own
+`--protocol`. For RKNN the model's input is the loaded `.rknn`'s, and, when it has a build
+record, the shape it was converted for: an NHWC protocol for a model converted for NCHW is
+refused before anything loads. Calbredge refuses rather than run one shape and record another.
 
 **Fix:** when a bundled protocol has the model's shape, the message names it with its full
 path: pass that `--protocol`. It is the protocol `calbredge init` would choose for the model.
@@ -489,10 +591,10 @@ Invalid value for '--model': File does not exist: model.onnx
 **Fix:** Use a path relative to where you are running from, or an absolute path:
 ```bash
 # From the directory that holds models/:
-calbredge run --model models/yolov8n.onnx --runtime onnxruntime
+calbredge run --model models/yolov8n.onnx --runtime onnxruntime --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 
 # Or with an absolute path from anywhere:
-calbredge run --model ~/models/yolov8n.onnx --runtime onnxruntime
+calbredge run --model ~/models/yolov8n.onnx --runtime onnxruntime --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 ```
 
 ---
@@ -502,7 +604,7 @@ calbredge run --model ~/models/yolov8n.onnx --runtime onnxruntime
 Run with `--dry-run --debug` to capture full environment info and paste it in your issue:
 
 ```bash
-calbredge run --model models/yolov8n.onnx --dry-run --debug
+calbredge run --model models/yolov8n.onnx --dry-run --debug --protocol "$(python -c 'import calbredge_protocol, os; print(os.path.dirname(calbredge_protocol.__file__))')/protocols/yolo640.yaml"
 ```
 
 Open a GitHub issue with:
@@ -681,9 +783,10 @@ the run completes and records no power. Temperature and thermal throttling are n
 on an RK3588, with or without a meter.
 
 **Fix:** attach the meter and install the meter's dependency
-(`calbredge-protocol[power-meter]`). Only one process may hold the meter. The figures are the
-whole board's draw at its power input, so they don't compare with a Jetson's, which are read
-at the module's input rail.
+(`calbredge-protocol[power-meter]`); `calbredge doctor`'s power telemetry line says whether
+the meter is on the USB bus and pyusb is installed. Only one process may hold the meter. The
+figures are the whole board's draw at its power input, so they don't compare with a Jetson's,
+which are read at the module's input rail.
 
 ---
 

@@ -77,7 +77,7 @@ def compute_latency_stats(samples: list[float]) -> LatencyStats:
     """
     if not samples:
         raise ValueError(
-            "samples must not be empty — warmup iterations must be excluded by the caller"
+            "samples must not be empty; warmup iterations must be excluded by the caller"
         )
 
     arr = np.array(samples, dtype=np.float64)

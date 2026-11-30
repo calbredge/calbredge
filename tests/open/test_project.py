@@ -19,6 +19,8 @@ from calbredge.project import (
     read_project,
     render_project,
     set_baseline,
+    trailing_comment,
+    update_project,
     write_project,
 )
 
@@ -93,7 +95,7 @@ def test_invalid_files_are_refused(tmp_path, data, message):
 
 def test_a_newer_schema_says_upgrade(tmp_path):
     # A newer file may also use keys this version doesn't know: the version is checked first.
-    data = _with(schema_version="2", targets_by_hardware=[])
+    data = _with(schema_version="3", targets_by_hardware=[])
     with pytest.raises(ProjectError, match="upgrade calbredge"):
         read_project(_write(tmp_path, data))
 
@@ -237,3 +239,102 @@ def test_a_failed_write_leaves_the_old_file_whole(tmp_path, monkeypatch):
         set_baseline(file, "b.yaml")
     assert file.read_bytes() == original
     assert sorted(p.name for p in file.parent.iterdir()) == ["project.yaml"]
+
+
+# --- schema 2: the images and the declared fidelity task --------------------------------
+
+PREPROCESSING = {
+    "channel_order": "rgb",
+    "layout": "nchw",
+    "resize": "letterbox",
+    "pad_value": 114,
+    "mean": [0, 0, 0],
+    "std": [255, 255, 255],
+}
+DETECTOR = {
+    "task": "yolov8_detector",
+    "score_threshold": 0.25,
+    "nms_iou": 0.45,
+    "presence_min_images": 5,
+}
+SCHEMA_2 = {
+    "preprocessing": PREPROCESSING,
+    "calibration_images": "images/calib",
+    "fidelity_images": "images/fidelity",
+    "fidelity": DETECTOR,
+    "fidelity_evidence": ".calbredge/fidelity/tensorrt-int8.json",
+}
+
+
+def test_a_project_without_the_new_keys_is_still_written_as_1(tmp_path):
+    text = write_project(_project(tmp_path)).read_text()
+    assert text.startswith("schema_version: '1'\n")
+    assert not any(key in text for key in SCHEMA_2)
+
+
+@pytest.mark.parametrize("key", list(SCHEMA_2))
+def test_any_new_key_writes_schema_2_and_round_trips(tmp_path, key):
+    written = _project(tmp_path, **{key: SCHEMA_2[key]})
+    file = write_project(written)
+    data = yaml.safe_load(file.read_text())
+    assert data["schema_version"] == "2"
+    assert list(data)[-5:] == list(SCHEMA_2)  # every schema-2 key, after the schema-1 ones
+    assert read_project(file) == written
+
+
+def test_a_full_schema_2_file_loads(tmp_path):
+    loaded = read_project(_write(tmp_path, _with(schema_version="2", **SCHEMA_2)))
+    assert loaded.preprocessing == PREPROCESSING
+    assert loaded.fidelity == DETECTOR
+    assert loaded.fidelity_evidence == ".calbredge/fidelity/tensorrt-int8.json"
+    assert loaded.schema_version == "2"
+
+
+def test_a_schema_1_file_with_a_new_key_says_to_set_2(tmp_path):
+    with pytest.raises(ProjectError, match='set schema_version to "2"'):
+        read_project(_write(tmp_path, _with(fidelity_images="images/fidelity")))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"preprocessing": {**PREPROCESSING, "resize": "stretch"}}, "pad_value"),
+        ({"preprocessing": {"channel_order": "rgb"}}, "preprocessing is invalid"),
+        ({"preprocessing": "rgb"}, "must be a mapping"),
+        ({"calibration_images": "/abs/calib"}, "relative"),
+        ({"fidelity": {"task": "segmentation"}}, "results-only"),
+        ({"fidelity": {"task": "classifier", "nms_iou": 0.45}}, "not for fidelity.task"),
+        ({"fidelity": {"task": "yolov8_detector", "nms_iou": 0.45}}, "needs score_threshold"),
+        ({"fidelity": {**DETECTOR, "score_threshold": 1.0}}, "above 0 and below 1"),
+        ({"fidelity": {**DETECTOR, "presence_min_images": 0}}, "1 or more"),
+        ({"fidelity": {**DETECTOR, "presence_min_images": True}}, "1 or more"),
+    ],
+)
+def test_invalid_schema_2_values_are_refused(tmp_path, changes, message):
+    with pytest.raises(ProjectError, match=re.escape(message)):
+        read_project(_write(tmp_path, _with(schema_version="2", **changes)))
+
+
+STARTER = "# a starter, to uncomment:\n# preprocessing:\n#   layout: nchw\n"
+
+
+def test_a_trailing_comment_is_written_and_kept_by_rewrites(tmp_path):
+    file = write_project(_project(tmp_path), comment=STARTER)
+    assert file.read_text().endswith("\n" + STARTER)
+    assert trailing_comment(file.read_text()) == STARTER
+    set_baseline(file, ".calbredge/baselines/b1.yaml")
+    update_project(file, fidelity_evidence=".calbredge/fidelity/tensorrt-int8.json")
+    text = file.read_text()
+    assert text.endswith("\n" + STARTER)
+    assert yaml.safe_load(text)["schema_version"] == "2"
+    assert read_project(file).target.baseline == ".calbredge/baselines/b1.yaml"
+
+
+def test_a_comment_must_be_comment_lines(tmp_path):
+    with pytest.raises(ProjectError, match="comment lines only"):
+        write_project(_project(tmp_path), comment="# fine\npreprocessing: {}\n")
+
+
+def test_no_trailing_comment_is_empty():
+    assert trailing_comment("schema_version: '1'\n") == ""
+    assert trailing_comment("a: 1\n\n# one\n\n# two\n") == "# one\n\n# two\n"

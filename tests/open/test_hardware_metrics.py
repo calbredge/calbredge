@@ -239,7 +239,7 @@ class TestHardwareSummaryLines:
         lines = _hardware_summary_lines(hm)
         power_lines = [line for line in lines if "Power:" in line]
         assert len(power_lines) == 1
-        assert "12.5W avg" in power_lines[0]
+        assert "12.50 W avg" in power_lines[0]
 
     def test_watts_average_none_skips_power_line(self):
         """When watts_average is None, the Power line is not emitted
@@ -357,11 +357,36 @@ class TestPostLoopPowerIsProvisional:
         assert not any("Power:" in line for line in lines)
 
     @pytest.mark.parametrize("boundary", [None, "windowed_bracket"])
-    def test_other_boundaries_print_as_before(self, boundary):
+    def test_other_boundaries_are_not_provisional(self, boundary):
         lines = _hardware_summary_lines(self._hm(), boundary)
         [power] = [line for line in lines if "Power:" in line]
-        assert power == "  Power:   7.5432W avg · 12.987W peak · 0.0335J/inference"
+        assert power == "  Power:   7.54 W avg · 12.99 W peak · 0.0335 J/inference"
         assert "provisional" not in power
+
+
+@pytest.mark.unit
+class TestWindowedPowerLineFormat:
+    """The windowed Power line is rounded for the console like the provisional one: watts to
+    two decimals, J/inference to four, a space before each unit. The values are unchanged."""
+
+    def test_the_jetson_smoke_test_figures_are_rounded(self):
+        hm = HardwareMetrics(
+            watts_average=14.298538318825091,
+            watts_peak=15.1536,
+            joules_per_inference=0.06378139693575045,
+            power_source="ina3221_sysfs",
+        )
+        lines = _hardware_summary_lines(hm, "windowed_bracket")
+        [power] = [line for line in lines if "Power:" in line]
+        assert power == "  Power:   14.30 W avg · 15.15 W peak · 0.0638 J/inference"
+        assert hm.watts_average == 14.298538318825091  # the recorded value is untouched
+        assert hm.joules_per_inference == 0.06378139693575045
+
+    def test_each_part_is_printed_only_when_set(self):
+        hm = HardwareMetrics(watts_peak=9.0, joules_per_inference=0.00012345)
+        lines = _hardware_summary_lines(hm, "windowed_bracket")
+        [power] = [line for line in lines if "Power:" in line]
+        assert power == "  Power:   9.00 W peak · 0.0001 J/inference"
 
 
 @pytest.mark.unit
@@ -456,6 +481,47 @@ class TestCollectHardwareMetrics:
         result = self._run(cpu_only)
         assert result is not None
         assert result.temperature_peak_celsius == pytest.approx(55.0)
+
+    @pytest.mark.parametrize(
+        "field",
+        ["cpu@.C", "gpu@.C", "gpu@1.2.3C", "cpu@4..2C", "gpu@.5C", "gpu@C", "gpu@-5C"],
+    )
+    def test_a_malformed_temperature_is_no_reading_not_a_failed_run(self, field):
+        # Before, "[\d.]+" matched "." and "1.2.3", and float() raised out of the run.
+        assert self._run(f"RAM 1930/7620MB {field}\n") is None
+        with_power = self._run(f"RAM 1930/7620MB {field} VDD_IN 5000mW/5000mW\n")
+        assert with_power is not None
+        assert with_power.watts_average == pytest.approx(5.0)
+        assert with_power.temperature_peak_celsius is None
+        assert with_power.thermal_throttle_detected is None
+
+    def test_a_malformed_temperature_beside_a_valid_one_keeps_the_valid_one(self):
+        output = "RAM 1930/7620MB gpu@1.2.3C\nRAM 1930/7620MB gpu@44.5C\n"
+        result = self._run(output)
+        assert result is not None
+        assert result.temperature_peak_celsius == pytest.approx(44.5)
+
+    def test_whole_degree_temperatures_still_parse(self):
+        result = self._run("RAM 1930/7620MB cpu@44C gpu@46C\n")
+        assert result is not None
+        assert result.temperature_peak_celsius == pytest.approx(46.0)
+
+    def test_a_zero_vdd_in_is_no_reading_never_0_watts(self):
+        result = self._run("RAM 1930/7620MB gpu@45.5C VDD_IN 0mW/0mW\n")
+        assert result is not None
+        assert result.watts_average is None
+        assert result.watts_peak is None
+        assert result.temperature_peak_celsius == pytest.approx(45.5)
+
+    def test_only_zero_vdd_in_readings_are_no_telemetry(self):
+        assert self._run("VDD_IN 0mW/0mW\nVDD_IN 0mW/3000mW\n") is None
+
+    def test_a_zero_vdd_in_beside_valid_ones_is_left_out_of_the_average(self):
+        output = "VDD_IN 4000mW/4000mW\nVDD_IN 0mW/2000mW\nVDD_IN 6000mW/3333mW\n"
+        result = self._run(output)
+        assert result is not None
+        assert result.watts_average == pytest.approx(5.0)  # (4 + 6) / 2, not (4 + 0 + 6) / 3
+        assert result.watts_peak == pytest.approx(6.0)
 
     def test_power_source_is_tegrastats(self):
         result = self._run(_SAMPLE_TEGRASTATS)
